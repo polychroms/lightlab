@@ -1,13 +1,14 @@
 use std::ops::Mul;
 
+use serde::Serialize;
+
 use crate::optics::elements::{ElementKind, OpticalElement, Scene};
 use crate::optics::geometry::curvature_from_radius;
 use crate::optics::material::Material;
 use crate::optics::{LAMBDA_C, LAMBDA_D, LAMBDA_F};
 
 /// Exact 2x2 paraxial ray transfer matrix operating on reduced coordinates (y, n*theta).
-/// Determinant is identically 1.0 for every lossless passive optical system.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct Mat2 {
     pub a: f64,
     pub b: f64,
@@ -28,7 +29,6 @@ impl Mat2 {
         self.a * self.d - self.b * self.c
     }
 
-    /// Free-space translation over distance `d_mm` in medium of refractive index `n`.
     #[inline]
     pub fn translate(d_mm: f64, n: f64) -> Self {
         Self {
@@ -39,7 +39,6 @@ impl Mat2 {
         }
     }
 
-    /// Refraction at spherical/conic interface of signed radius `r` from `n1` to `n2`.
     #[inline]
     pub fn refract(r: f64, n1: f64, n2: f64) -> Self {
         let phi = (n2 - n1) * curvature_from_radius(r);
@@ -51,11 +50,11 @@ impl Mat2 {
         }
     }
 
-    /// Reflection from an on-axis mirror of signed radius `r` in medium `n0`
-    /// (concave facing left has r < 0 and positive optical power phi = -2*n0/r > 0).
+    /// Reflection from an on-axis mirror with local signed radius `r` in medium `n0`
+    /// approached along axial direction `dir_sign` (+1 from left, -1 from right).
     #[inline]
-    pub fn reflect(r: f64, n0: f64) -> Self {
-        let phi = -2.0 * n0 * curvature_from_radius(r);
+    pub fn reflect_dir(r: f64, n0: f64, dir_sign: f64) -> Self {
+        let phi = -dir_sign * 2.0 * n0 * curvature_from_radius(r);
         Self {
             a: 1.0,
             b: 0.0,
@@ -64,7 +63,6 @@ impl Mat2 {
         }
     }
 
-    /// Convert reduced-angle matrix (y, n0*theta) to geometric-angle matrix (y, theta) in ambient n0.
     #[inline]
     pub fn to_geometric(self, n0: f64) -> Self {
         Self {
@@ -90,46 +88,34 @@ impl Mul for Mat2 {
     }
 }
 
-/// Complete paraxial Gaussian optics characterization of an optical system or single element.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ParaxialResult {
     pub lambda_nm: f64,
     pub element_count: usize,
+    /// Outgoing propagation direction (+1.0 = +x right, -1.0 = -x left).
     pub is_reflective: bool,
-    /// Geometric ABCD matrix between first vertex and last vertex in ambient medium n0.
     pub abcd: Mat2,
     pub x_first_vertex: f64,
     pub x_last_vertex: f64,
-    /// Effective focal length (mm). None when system is afocal (|C| < 1e-10).
     pub efl_mm: Option<f64>,
-    /// Back focal length (distance from last vertex to back focus F2 along outgoing axis, mm).
     pub bfl_mm: Option<f64>,
-    /// Front focal length (distance from front focus F1 to first vertex, mm).
     pub ffl_mm: Option<f64>,
-    /// World x-coordinate of back focal point F2 (mm).
     pub f2_world_x: Option<f64>,
-    /// World x-coordinate of front focal point F1 (mm).
     pub f1_world_x: Option<f64>,
-    /// World x-coordinate of front principal plane H1 (mm).
     pub h1_world_x: Option<f64>,
-    /// World x-coordinate of back principal plane H2 (mm).
     pub h2_world_x: Option<f64>,
-    /// Afocal angular magnification (for telescopes where C ~ 0): m_theta = D = 1/A.
     pub afocal_angular_mag: Option<f64>,
-    /// Exact paraxial longitudinal chromatic aberration: F2(C) - F2(F) in mm.
     pub paraxial_lca_fc_mm: Option<f64>,
-    /// Paraxial EFL at Fraunhofer F, d, C lines (mm).
     pub efl_f_d_c: Option<(f64, f64, f64)>,
 }
 
-/// Compute exact paraxial ABCD matrix for a single element (ThickLens, DoubletLens, or Curved Mirror).
 pub fn element_paraxial(
     el: &OpticalElement,
     ambient: Material,
     lambda_nm: f64,
 ) -> Option<ParaxialResult> {
     let n0 = ambient.refractive_index(lambda_nm);
-    let (m_red, x_first, x_last, is_refl) = single_element_matrix(el, n0, lambda_nm)?;
+    let (m_red, x_first, x_last, is_refl) = single_element_matrix(el, n0, lambda_nm, 1.0)?;
     let mut res = build_paraxial_result(m_red, n0, x_first, x_last, is_refl, 1, lambda_nm);
 
     if !is_refl {
@@ -137,9 +123,9 @@ pub fn element_paraxial(
         let nd0 = ambient.refractive_index(LAMBDA_D);
         let nc0 = ambient.refractive_index(LAMBDA_C);
         if let (Some((mf, _, xf_last, _)), Some((md, _, _, _)), Some((mc, _, xc_last, _))) = (
-            single_element_matrix(el, nf0, LAMBDA_F),
-            single_element_matrix(el, nd0, LAMBDA_D),
-            single_element_matrix(el, nc0, LAMBDA_C),
+            single_element_matrix(el, nf0, LAMBDA_F, 1.0),
+            single_element_matrix(el, nd0, LAMBDA_D, 1.0),
+            single_element_matrix(el, nc0, LAMBDA_C, 1.0),
         ) {
             let rf = build_paraxial_result(mf, nf0, x_first, xf_last, false, 1, LAMBDA_F);
             let rd = build_paraxial_result(md, nd0, x_first, x_last, false, 1, LAMBDA_D);
@@ -155,19 +141,19 @@ pub fn element_paraxial(
     Some(res)
 }
 
-/// Compute exact cascaded paraxial ABCD system analysis for all enabled on-axis refractive/mirror elements.
-/// Elements are considered on-axis when |y| <= 1.0 mm and rotation is within 2 deg of 0 or 180 deg.
 pub fn analyze_system_paraxial(scene: &Scene, lambda_nm: f64) -> Option<ParaxialResult> {
     let mut res = cascade_on_axis(scene, lambda_nm)?;
-    if !res.is_reflective {
-        let rf = cascade_on_axis(scene, LAMBDA_F);
-        let rd = cascade_on_axis(scene, LAMBDA_D);
-        let rc = cascade_on_axis(scene, LAMBDA_C);
-        if let (Some(rf), Some(rd), Some(rc)) = (rf, rd, rc) {
-            if let (Some(ef), Some(ed), Some(ec)) = (rf.efl_mm, rd.efl_mm, rc.efl_mm) {
+    let rf = cascade_on_axis(scene, LAMBDA_F);
+    let rd = cascade_on_axis(scene, LAMBDA_D);
+    let rc = cascade_on_axis(scene, LAMBDA_C);
+    if let (Some(rf), Some(rd), Some(rc)) = (rf, rd, rc) {
+        if let (Some(ef), Some(ed), Some(ec)) = (rf.efl_mm, rd.efl_mm, rc.efl_mm) {
+            if (ef - ec).abs() > 1e-9 {
                 res.efl_f_d_c = Some((ef, ed, ec));
             }
-            if let (Some(f2f), Some(f2c)) = (rf.f2_world_x, rc.f2_world_x) {
+        }
+        if let (Some(f2f), Some(f2c)) = (rf.f2_world_x, rc.f2_world_x) {
+            if (f2c - f2f).abs() > 1e-9 {
                 res.paraxial_lca_fc_mm = Some(f2c - f2f);
             }
         }
@@ -204,16 +190,50 @@ fn cascade_on_axis(scene: &Scene, lambda_nm: f64) -> Option<ParaxialResult> {
 
     on_axis.sort_by(|a, b| a.position.x.total_cmp(&b.position.x));
 
-    // Handle pure curved mirror (single on-axis curved mirror) directly.
-    if on_axis.len() == 1 {
-        if let Some((m, xf, xl, is_refl)) = single_element_matrix(on_axis[0], n0, lambda_nm) {
+    // Check for two-mirror Cassegrain/Gregorian configuration:
+    // Secondary mirror at x_sec < x_pri (no central hole) and Primary mirror at x_pri with hole_half_height > 0!
+    let mirrors: Vec<&OpticalElement> = on_axis
+        .iter()
+        .copied()
+        .filter(|e| matches!(e.kind, ElementKind::Mirror { .. }))
+        .collect();
+
+    if mirrors.len() == 2 {
+        let m_left = mirrors[0];
+        let m_right = mirrors[1];
+        let right_has_hole = matches!(
+            m_right.kind,
+            ElementKind::Mirror {
+                hole_half_height,
+                ..
+            } if hole_half_height > 0.0
+        );
+        if right_has_hole {
+            // Cassegrain / Gregorian sequence: Primary (right, +1) -> d -> Secondary (left, -1) -> lenses to the right of primary (if any)
+            let (m1, xf1, xl1, _) = single_element_matrix(m_right, n0, lambda_nm, 1.0)?;
+            let (m2, _xf2, xl2, _) = single_element_matrix(m_left, n0, lambda_nm, -1.0)?;
+            let d12 = (xl1 - xl2).abs();
+            let mut m_tot = m2 * Mat2::translate(d12, n0) * m1;
+            let mut prev_x = xl2;
+            let mut count = 2usize;
+
+            // Any refractive field-corrector lenses placed after the primary hole along +x
+            for el in &on_axis {
+                if el.position.x > m_right.position.x && !matches!(el.kind, ElementKind::Mirror { .. }) {
+                    if let Some((m_el, xf, xl, _)) = single_element_matrix(el, n0, lambda_nm, 1.0) {
+                        let gap = xf - prev_x;
+                        m_tot = m_el * Mat2::translate(gap, n0) * m_tot;
+                        prev_x = xl;
+                        count += 1;
+                    }
+                }
+            }
             return Some(build_paraxial_result(
-                m, n0, xf, xl, is_refl, 1, lambda_nm,
+                m_tot, n0, xf1, prev_x, false, count, lambda_nm,
             ));
         }
     }
 
-    // Cascade refractive elements along +x (stop if an on-axis mirror terminates forward path).
     let mut m_total = Mat2::IDENTITY;
     let mut x_first = 0.0;
     let mut prev_x_last = 0.0;
@@ -221,7 +241,7 @@ fn cascade_on_axis(scene: &Scene, lambda_nm: f64) -> Option<ParaxialResult> {
     let mut is_refl = false;
 
     for el in on_axis {
-        let Some((m_el, xf, xl, el_refl)) = single_element_matrix(el, n0, lambda_nm) else {
+        let Some((m_el, xf, xl, el_refl)) = single_element_matrix(el, n0, lambda_nm, 1.0) else {
             continue;
         };
         if count == 0 {
@@ -264,6 +284,7 @@ fn single_element_matrix(
     el: &OpticalElement,
     n0: f64,
     lambda_nm: f64,
+    dir_sign: f64,
 ) -> Option<(Mat2, f64, f64, bool)> {
     let flipped = (el.angle_deg.rem_euclid(360.0) - 180.0).abs() < 2.0;
 
@@ -315,7 +336,7 @@ fn single_element_matrix(
                 return None;
             }
             let r_eff = if flipped { -radius } else { radius };
-            let m = Mat2::reflect(r_eff, n0);
+            let m = Mat2::reflect_dir(r_eff, n0, dir_sign);
             Some((m, el.position.x, el.position.x, true))
         }
         _ => None,
@@ -364,8 +385,6 @@ fn build_paraxial_result(
     let bfl = abcd.a * efl;
     let ffl = abcd.d * efl;
 
-    // For a concave mirror facing left (is_reflective = true), outgoing rays travel toward -x,
-    // so positive focal distance lies to the LEFT of the mirror vertex.
     let (f2_x, h2_x, f1_x, h1_x) = if is_reflective {
         let f_pos = x_last - bfl;
         (f_pos, x_last - (bfl - efl), f_pos, x_first)

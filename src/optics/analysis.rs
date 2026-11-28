@@ -1,9 +1,11 @@
+use serde::Serialize;
+
 use crate::optics::elements::{ElementKind, Scene, SourceKind};
 use crate::optics::paraxial::{analyze_system_paraxial, ParaxialResult};
 use crate::optics::tracer::{DetectorHit, RaySegment, TraceResult};
-use crate::optics::{Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_F};
+use crate::optics::{Stokes, Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_F};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FocusMetrics {
     pub best_focus_pos: Vec2,
     pub rms_spot_radius_um: f64,
@@ -12,32 +14,32 @@ pub struct FocusMetrics {
     pub f_number: Option<f64>,
     pub airy_radius_um: Option<f64>,
     pub diffraction_limited: Option<bool>,
-    /// Longitudinal spherical aberration: x_paraxial - x_marginal (mm).
     pub lsa_mm: Option<f64>,
-    /// Transverse spherical aberration at paraxial focus (um).
     pub tsa_um: Option<f64>,
-    /// Ray-traced longitudinal chromatic aberration: x_focus(C) - x_focus(F) (mm).
     pub ray_lca_fc_mm: Option<f64>,
-    /// Wavefront OPD peak-to-valley at best focus (waves).
     pub opd_pv_waves: Option<f64>,
-    /// Wavefront OPD RMS at best focus (waves).
     pub opd_rms_waves: Option<f64>,
-    /// Marechal Strehl ratio approximation exp(-(2*pi*sigma_opd)^2).
     pub strehl_ratio: Option<f64>,
     pub ray_count: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DetectorMetrics {
     pub detector_id: u64,
     pub detector_name: String,
     pub hit_count: usize,
     pub total_power_mw: f64,
+    /// Coherent interferometric power (superposing complex phasors sqrt(P)*exp(i*(2*pi*OPL/lambda + phi)) per bin).
+    pub coherent_power_mw: f64,
+    /// Michelson fringe visibility (I_max - I_min)/(I_max + I_min) when >= 2 coherent beams overlap.
+    pub fringe_visibility: Option<f64>,
     pub throughput_pct: f64,
+    pub stokes: Stokes,
     pub power_s_mw: f64,
     pub power_p_mw: f64,
-    /// Degree of linear polarization |Pp - Ps| / (Pp + Ps) in [0, 1].
     pub dop: f64,
+    pub dolp: f64,
+    pub docp: f64,
     pub centroid_y_mm: f64,
     pub rms_spot_radius_um: f64,
     pub geo_spot_radius_um: f64,
@@ -45,11 +47,11 @@ pub struct DetectorMetrics {
     pub opl_min_mm: f64,
     pub opl_max_mm: f64,
     pub opl_spread_um: f64,
-    /// Histogram bins (y_mm_center, power_mw, dominant_lambda_nm).
-    pub irradiance_bins: Vec<(f64, f64, f64)>,
+    /// Histogram bins: (y_mm_center, incoherent_power_mw, coherent_power_mw, dominant_lambda_nm).
+    pub irradiance_bins: Vec<(f64, f64, f64, f64)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct FanSample {
     pub pupil: f64,
     pub dy_um: f64,
@@ -57,7 +59,7 @@ pub struct FanSample {
     pub lambda_nm: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OpticalAnalysis {
     pub primary_lambda_nm: f64,
     pub paraxial: Option<ParaxialResult>,
@@ -80,14 +82,12 @@ pub fn analyze_optics(scene: &Scene, trace: &TraceResult) -> OpticalAnalysis {
 
     let paraxial = analyze_system_paraxial(scene, primary_lambda_nm);
 
-    // Collect terminal primary (non-ghost) rays that interacted with optical elements.
     let mut exit_rays: Vec<&RaySegment> = trace
         .segments
         .iter()
         .filter(|s| s.is_terminal && !s.is_ghost && s.interacted && s.dir.x.abs() > 0.05)
         .collect();
 
-    // Pick primary source if multiple sources exist so focus metrics stay coherent.
     if let Some(first_src) = scene.sources.iter().find(|s| s.enabled) {
         let same_src: Vec<&RaySegment> = exit_rays
             .iter()
@@ -96,6 +96,32 @@ pub fn analyze_optics(scene: &Scene, trace: &TraceResult) -> OpticalAnalysis {
             .collect();
         if !same_src.is_empty() {
             exit_rays = same_src;
+        }
+    }
+
+    // If multiple bounce depths exist (e.g. Cassegrain primary+secondary bounce=2 vs stray bounce=1),
+    // select the bounce depth carrying the greatest total optical power.
+    let mut bounce_powers: Vec<(u32, f64)> = Vec::new();
+    for r in &exit_rays {
+        if let Some(entry) = bounce_powers.iter_mut().find(|e| e.0 == r.bounce) {
+            entry.1 += r.total_power_mw();
+        } else {
+            bounce_powers.push((r.bounce, r.total_power_mw()));
+        }
+    }
+    if bounce_powers.len() > 1 {
+        if let Some((dom_b, _)) = bounce_powers
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            let dom: Vec<&RaySegment> = exit_rays
+                .iter()
+                .copied()
+                .filter(|r| r.bounce == dom_b)
+                .collect();
+            if dom.len() >= 2 {
+                exit_rays = dom;
+            }
         }
     }
 
@@ -114,8 +140,6 @@ pub fn analyze_optics(scene: &Scene, trace: &TraceResult) -> OpticalAnalysis {
     );
 
     let ray_fan = compute_ray_fan(&exit_rays, focus.as_ref(), paraxial.as_ref());
-
-    // Analyze first enabled detector (or detector with most hits).
     let detector = analyze_primary_detector(scene, trace);
 
     OpticalAnalysis {
@@ -174,7 +198,6 @@ pub fn solve_best_focus(rays: &[&RaySegment]) -> Option<(Vec2, f64, f64)> {
         den += w * dm * dm;
     }
 
-    // Parallel / afocal bundle: rays do not converge.
     if den < 1e-12 * w_sum {
         return None;
     }
@@ -210,7 +233,6 @@ fn compute_focus_metrics(
     };
     let (best_focus_pos, rms_um, geo_um) = solve_best_focus(eval_rays)?;
 
-    // Compute marginal numerical aperture NA = n * sin(theta_max) relative to mean ray angle.
     let mean_dir = {
         let mut s = Vec2::ZERO;
         for r in eval_rays {
@@ -234,14 +256,11 @@ fn compute_focus_metrics(
         None
     };
 
-    // Diffraction-limited Airy disk radius r_Airy = 1.22 * lambda * f/# (um).
     let airy_radius_um = f_number.map(|fno| 1.22 * (primary_lambda_nm * 1e-3) * fno);
     let diffraction_limited = airy_radius_um.map(|airy| rms_um <= airy);
 
-    // Longitudinal & transverse spherical aberration (comparing paraxial focus vs marginal ray intercept).
     let (lsa_mm, tsa_um) = compute_spherical_aberration(eval_rays, paraxial, best_focus_pos.y);
 
-    // Longitudinal chromatic aberration between Fraunhofer C (656.27 nm) and F (486.13 nm).
     let c_rays: Vec<&RaySegment> = all_exit_rays
         .iter()
         .copied()
@@ -257,8 +276,6 @@ fn compute_focus_metrics(
         _ => None,
     };
 
-    // Exact exit-pupil reference sphere OPD & Strehl ratio (only meaningful for coherent single-source
-    // collimated/point beams where all rays share an initial wavefront).
     let coherent_source = scene.sources.iter().find(|s| s.enabled).is_some_and(|s| {
         matches!(
             s.kind,
@@ -298,7 +315,6 @@ fn compute_spherical_aberration(
     let Some(px) = paraxial.and_then(|p| p.f2_world_x) else {
         return (None, None);
     };
-    // Marginal ray = ray with largest |pupil_coord|
     let marginal = rays
         .iter()
         .copied()
@@ -316,7 +332,6 @@ fn compute_spherical_aberration(
     (Some(lsa), Some(tsa))
 }
 
-/// Exact exit-pupil reference sphere Optical Path Difference (OPD) in waves relative to chief ray.
 fn compute_opd_metrics(
     rays: &[&RaySegment],
     focus: Vec2,
@@ -343,20 +358,17 @@ fn compute_opd_metrics(
     (Some(pv), Some(rms), Some(strehl))
 }
 
-/// Compute exact OPD (in waves) for each ray relative to a reference sphere centered at `focus`.
 fn compute_ray_opds(rays: &[&RaySegment], focus: Vec2, lambda_nm: f64) -> Vec<f64> {
     if rays.is_empty() {
         return Vec::new();
     }
     let lam_mm = lambda_nm * 1e-6;
-    // Pick chief ray (smallest |pupil_coord|)
     let chief = rays
         .iter()
         .copied()
         .min_by(|a, b| a.pupil_coord.abs().total_cmp(&b.pupil_coord.abs()))
         .unwrap();
 
-    // Reference sphere radius: distance from chief exit point to focus (clamped large enough to intersect all rays).
     let mut max_perp = 0.0_f64;
     for r in rays {
         let v = r.start - focus;
@@ -394,7 +406,6 @@ fn compute_ray_fan(
         return Vec::new();
     };
 
-    // Group by wavelength (bucketed to 0.5 nm) so OPD is referenced per wavelength's chief ray.
     let mut wavelengths: Vec<f64> = Vec::new();
     for r in exit_rays {
         if !wavelengths.iter().any(|&w| (w - r.lambda_nm).abs() < 0.5) {
@@ -440,7 +451,6 @@ fn analyze_primary_detector(scene: &Scene, trace: &TraceResult) -> Option<Detect
         return None;
     }
 
-    // Choose detector with the most hits (tie-break: first detector).
     let det = detectors
         .into_iter()
         .max_by_key(|d| {
@@ -464,10 +474,15 @@ fn analyze_primary_detector(scene: &Scene, trace: &TraceResult) -> Option<Detect
             detector_name: det.name.clone(),
             hit_count: 0,
             total_power_mw: 0.0,
+            coherent_power_mw: 0.0,
+            fringe_visibility: None,
             throughput_pct: 0.0,
+            stokes: Stokes::ZERO,
             power_s_mw: 0.0,
             power_p_mw: 0.0,
             dop: 0.0,
+            dolp: 0.0,
+            docp: 0.0,
             centroid_y_mm: 0.0,
             rms_spot_radius_um: 0.0,
             geo_spot_radius_um: 0.0,
@@ -480,8 +495,7 @@ fn analyze_primary_detector(scene: &Scene, trace: &TraceResult) -> Option<Detect
     }
 
     let mut total_p = 0.0;
-    let mut ps = 0.0;
-    let mut pp = 0.0;
+    let mut sum_stokes = Stokes::ZERO;
     let mut y_sum = 0.0;
     let mut ang_sum = 0.0;
     let mut opl_min = f64::INFINITY;
@@ -490,8 +504,7 @@ fn analyze_primary_detector(scene: &Scene, trace: &TraceResult) -> Option<Detect
     for h in &hits {
         let p = h.total_power_mw();
         total_p += p;
-        ps += h.power_s_mw;
-        pp += h.power_p_mw;
+        sum_stokes = sum_stokes + h.stokes;
         y_sum += p * h.local_y;
         ang_sum += p * h.incidence_rad.to_degrees();
         opl_min = opl_min.min(h.opl_mm);
@@ -514,36 +527,71 @@ fn analyze_primary_detector(scene: &Scene, trace: &TraceResult) -> Option<Detect
         _ => 25.0,
     };
 
-    // Build 48-bin irradiance histogram centered around the hit span (or detector aperture).
-    let bin_count = 48usize;
+    // 49-bin (odd!) incoherent + coherent phasor irradiance histogram so y = centroid sits squarely in the center bin
+    let bin_count = 49usize;
     let span_half = (max_r * 1.25).max(0.25).min(half_h);
     let y_lo = (centroid - span_half).max(-half_h);
     let y_hi = (centroid + span_half).min(half_h);
     let width = (y_hi - y_lo).max(1e-4);
-    let mut bin_power = vec![0.0_f64; bin_count];
-    let mut bin_lam_w = vec![0.0_f64; bin_count];
 
-    for h in &hits {
+    let mut bin_incoh = vec![0.0_f64; bin_count];
+    let mut bin_lam_w = vec![0.0_f64; bin_count];
+    let mut bin_hits: Vec<Vec<&DetectorHit>> = vec![Vec::new(); bin_count];
+
+    for &h in &hits {
         let frac = ((h.local_y - y_lo) / width).clamp(0.0, 0.999999);
         let idx = (frac * bin_count as f64) as usize;
         let p = h.total_power_mw();
-        bin_power[idx] += p;
+        bin_incoh[idx] += p;
         bin_lam_w[idx] += p * h.lambda_nm;
+        bin_hits[idx].push(h);
     }
+
+    let mut total_coherent = 0.0;
+    let mut active_bin_coh: Vec<f64> = Vec::new();
+    let mut multi_ray_overlap = false;
 
     let irradiance_bins = (0..bin_count)
         .map(|i| {
             let y_c = y_lo + ((i as f64 + 0.5) / bin_count as f64) * width;
-            let p = bin_power[i];
-            let lam = if p > 1e-15 { bin_lam_w[i] / p } else { LAMBDA_D };
-            (y_c, p, lam)
+            let p_inc = bin_incoh[i];
+            let lam = if p_inc > 1e-15 {
+                bin_lam_w[i] / p_inc
+            } else {
+                LAMBDA_D
+            };
+            let p_coh = coherent_bin_power(&bin_hits[i]);
+            if bin_hits[i].len() >= 2 {
+                multi_ray_overlap = true;
+                active_bin_coh.push(p_coh);
+            }
+            total_coherent += p_coh;
+            (y_c, p_inc, p_coh, lam)
         })
         .collect();
 
-    let dop = if total_p > 1e-15 {
-        (pp - ps).abs() / total_p
+    let fringe_visibility = if multi_ray_overlap && active_bin_coh.len() >= 2 {
+        let i_max = active_bin_coh.iter().copied().fold(0.0_f64, f64::max);
+        let i_min = active_bin_coh
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        if i_max + i_min > 1e-12 {
+            Some(((i_max - i_min) / (i_max + i_min)).clamp(0.0, 1.0))
+        } else {
+            None
+        }
+    } else if hits.len() == 2 && (hits[0].local_y - hits[1].local_y).abs() < 1e-3 {
+        // Two-beam interferometer spot visibility V = 2*sqrt(I1*I2)/(I1+I2)
+        let p1 = hits[0].total_power_mw();
+        let p2 = hits[1].total_power_mw();
+        if p1 + p2 > 1e-15 {
+            Some((2.0 * (p1 * p2).sqrt() / (p1 + p2)).clamp(0.0, 1.0))
+        } else {
+            None
+        }
     } else {
-        0.0
+        None
     };
 
     let throughput_pct = if trace.total_emitted_mw > 1e-15 {
@@ -557,10 +605,15 @@ fn analyze_primary_detector(scene: &Scene, trace: &TraceResult) -> Option<Detect
         detector_name: det.name.clone(),
         hit_count: hits.len(),
         total_power_mw: total_p,
+        coherent_power_mw: total_coherent,
+        fringe_visibility,
         throughput_pct,
-        power_s_mw: ps,
-        power_p_mw: pp,
-        dop,
+        stokes: sum_stokes,
+        power_s_mw: sum_stokes.power_s(),
+        power_p_mw: sum_stokes.power_p(),
+        dop: sum_stokes.dop(),
+        dolp: sum_stokes.dolp(),
+        docp: sum_stokes.docp(),
         centroid_y_mm: centroid,
         rms_spot_radius_um: (var / denom).sqrt() * 1000.0,
         geo_spot_radius_um: max_r * 1000.0,
@@ -572,7 +625,52 @@ fn analyze_primary_detector(scene: &Scene, trace: &TraceResult) -> Option<Detect
     })
 }
 
-/// Format a crisp scientific text report suitable for clipboard export or logging.
+/// Coherent phasor superposition within a detector spatial bin:
+/// Rays from the same source and wavelength interfere coherently in s and p channels;
+/// distinct sources or wavelengths add incoherently.
+fn coherent_bin_power(hits: &[&DetectorHit]) -> f64 {
+    if hits.is_empty() {
+        return 0.0;
+    }
+    if hits.len() == 1 {
+        return hits[0].total_power_mw();
+    }
+
+    let mut groups: Vec<(u64, f64, f64, f64, f64, f64)> = Vec::new(); // (src, lam, re_s, im_s, re_p, im_p)
+    for h in hits {
+        let lam_mm = h.lambda_nm * 1e-6;
+        let phase = (2.0 * std::f64::consts::PI * (h.opl_mm / lam_mm)) + h.phase_shift_rad;
+        let (sp, cp) = phase.sin_cos();
+        let as_amp = h.power_s_mw.max(0.0).sqrt();
+        let ap_amp = h.power_p_mw.max(0.0).sqrt();
+
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.0 == h.source_id && (g.1 - h.lambda_nm).abs() < 0.05)
+        {
+            g.2 += as_amp * cp;
+            g.3 += as_amp * sp;
+            g.4 += ap_amp * cp;
+            g.5 += ap_amp * sp;
+        } else {
+            groups.push((
+                h.source_id,
+                h.lambda_nm,
+                as_amp * cp,
+                as_amp * sp,
+                ap_amp * cp,
+                ap_amp * sp,
+            ));
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(_, _, rs, is, rp, ip)| rs * rs + is * is + rp * rp + ip * ip)
+        .sum()
+}
+
+/// Format a crisp scientific text report suitable for CLI stdout, file export, or clipboard.
 pub fn format_scientific_report(scene: &Scene, analysis: &OpticalAnalysis) -> String {
     let mut s = String::from("=== LightLab Scientific Optical Report ===\n");
     s.push_str(&format!("Scene: {}\n", scene.name));
@@ -628,9 +726,14 @@ pub fn format_scientific_report(scene: &Scene, analysis: &OpticalAnalysis) -> St
             f.rms_spot_radius_um, f.geo_spot_radius_um
         ));
         if let (Some(fno), Some(airy)) = (f.f_number, f.airy_radius_um) {
+            let status = if f.diffraction_limited.unwrap_or(false) {
+                "Diffraction-Limited"
+            } else {
+                "Aberration-Limited"
+            };
             s.push_str(&format!(
-                "Working f/# = f/{:.3} | NA = {:.5} | Airy Radius = {:.4} um\n",
-                fno, f.marginal_na, airy
+                "Working f/# = f/{:.3} | NA = {:.5} | Airy Radius = {:.4} um ({})\n",
+                fno, f.marginal_na, airy, status
             ));
         }
         if let Some(lsa) = f.lsa_mm {
@@ -653,12 +756,12 @@ pub fn format_scientific_report(scene: &Scene, analysis: &OpticalAnalysis) -> St
     if let Some(d) = &analysis.detector {
         s.push_str(&format!("--- Detector: {} ---\n", d.detector_name));
         s.push_str(&format!(
-            "Hits: {} | Power: {:.5} mW ({:.3}% throughput)\n",
-            d.hit_count, d.total_power_mw, d.throughput_pct
+            "Hits: {} | Incoherent Power: {:.5} mW ({:.3}% throughput) | Coherent Power: {:.5} mW\n",
+            d.hit_count, d.total_power_mw, d.throughput_pct, d.coherent_power_mw
         ));
         s.push_str(&format!(
-            "Polarization: Ps = {:.5} mW, Pp = {:.5} mW (DoP = {:.4})\n",
-            d.power_s_mw, d.power_p_mw, d.dop
+            "Stokes: [{:+.4}, {:+.4}, {:+.4}, {:+.4}] mW | DoP = {:.4} | DoLP = {:.4} | DoCP = {:+.4}\n",
+            d.stokes.0[0], d.stokes.0[1], d.stokes.0[2], d.stokes.0[3], d.dop, d.dolp, d.docp
         ));
         s.push_str(&format!(
             "Centroid y = {:.6} mm | RMS = {:.4} um | GEO = {:.4} um\n",
@@ -673,14 +776,14 @@ pub fn format_scientific_report(scene: &Scene, analysis: &OpticalAnalysis) -> St
     s
 }
 
-/// Export detector hits as CSV for external scientific analysis (Python/MATLAB/Origin).
+/// Export detector hits as CSV for external scientific analysis.
 pub fn export_detector_csv(trace: &TraceResult) -> String {
     let mut csv = String::from(
-        "detector_id,world_x_mm,world_y_mm,local_y_mm,dir_x,dir_y,incidence_deg,lambda_nm,power_s_mw,power_p_mw,power_total_mw,opl_mm,bounce,is_ghost,pupil_coord\n",
+        "detector_id,world_x_mm,world_y_mm,local_y_mm,dir_x,dir_y,incidence_deg,lambda_nm,power_s_mw,power_p_mw,power_total_mw,stokes_s1,stokes_s2,stokes_s3,opl_mm,phase_rad,bounce,is_ghost,pupil_coord\n",
     );
     for h in &trace.detector_hits {
         csv.push_str(&format!(
-            "{},{:.9},{:.9},{:.9},{:.9},{:.9},{:.6},{:.4},{:.9},{:.9},{:.9},{:.9},{},{},{:.6}\n",
+            "{},{:.9},{:.9},{:.9},{:.9},{:.9},{:.6},{:.4},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.6},{},{},{:.6}\n",
             h.detector_id,
             h.world_pos.x,
             h.world_pos.y,
@@ -692,7 +795,11 @@ pub fn export_detector_csv(trace: &TraceResult) -> String {
             h.power_s_mw,
             h.power_p_mw,
             h.total_power_mw(),
+            h.stokes.0[1],
+            h.stokes.0[2],
+            h.stokes.0[3],
             h.opl_mm,
+            h.phase_shift_rad,
             h.bounce,
             h.is_ghost,
             h.pupil_coord

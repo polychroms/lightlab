@@ -16,7 +16,7 @@ pub enum Material {
     Water,
     Diamond,
     /// Custom dispersive glass defined by d-line index n_d and Abbe number V_d (Cauchy 2-term).
-    /// Setting abbe_vd >= 1e6 (or <= 0.0) disables dispersion (constant n = nd).
+    /// Setting abbe_vd >= 1e5 (or <= 0.0) disables dispersion (constant n = nd).
     Custom { nd: f64, abbe_vd: f64 },
 }
 
@@ -33,6 +33,50 @@ impl Material {
         Material::Water,
         Material::Diamond,
     ];
+
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Material::Vacuum => "vacuum",
+            Material::Air => "air",
+            Material::NBk7 => "nbk7",
+            Material::NSf11 => "nsf11",
+            Material::NF2 => "nf2",
+            Material::FusedSilica => "fused-silica",
+            Material::NLak9 => "nlak9",
+            Material::CaF2 => "caf2",
+            Material::Water => "water",
+            Material::Diamond => "diamond",
+            Material::Custom { .. } => "custom",
+        }
+    }
+
+    /// Parse material from case-insensitive CLI slug or `"nd:vd"` custom syntax (e.g. `"1.65:45"`).
+    pub fn from_slug(s: &str) -> Option<Self> {
+        let k = s.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        match k.as_str() {
+            "vacuum" | "vac" => Some(Self::Vacuum),
+            "air" | "stp" => Some(Self::Air),
+            "nbk7" | "n-bk7" | "bk7" | "crown" => Some(Self::NBk7),
+            "nsf11" | "n-sf11" | "sf11" => Some(Self::NSf11),
+            "nf2" | "n-f2" | "f2" | "flint" => Some(Self::NF2),
+            "fused-silica" | "silica" | "sio2" | "quartz" => Some(Self::FusedSilica),
+            "nlak9" | "n-lak9" | "lak9" => Some(Self::NLak9),
+            "caf2" | "fluorite" => Some(Self::CaF2),
+            "water" | "h2o" => Some(Self::Water),
+            "diamond" => Some(Self::Diamond),
+            _ => {
+                if let Some((a, b)) = k.split_once(':') {
+                    let nd = a.parse::<f64>().ok()?;
+                    let vd = b.parse::<f64>().ok()?;
+                    Some(Self::Custom { nd, abbe_vd: vd })
+                } else if let Ok(nd) = k.parse::<f64>() {
+                    Some(Self::Custom { nd, abbe_vd: 1e6 })
+                } else {
+                    None
+                }
+            }
+        }
+    }
 
     pub fn name(&self) -> &'static str {
         match self {
@@ -77,29 +121,30 @@ impl Material {
                 [1.39757037, 0.159201403, 1.2686543],
                 [0.00995906143, 0.0546931752, 119.248346],
             ),
-            Material::FusedSilica => {
-                // Malitson (1965)
-                sellmeier3(
-                    l2,
-                    [0.6961663, 0.4079426, 0.8974794],
-                    [0.0684043_f64.powi(2), 0.1162414_f64.powi(2), 9.896161_f64.powi(2)],
-                )
-            }
+            Material::FusedSilica => sellmeier3(
+                l2,
+                [0.6961663, 0.4079426, 0.8974794],
+                [
+                    0.0684043_f64.powi(2),
+                    0.1162414_f64.powi(2),
+                    9.896161_f64.powi(2),
+                ],
+            ),
             Material::NLak9 => sellmeier3(
                 l2,
                 [1.46231905, 0.344399589, 1.15508372],
                 [0.00724270156, 0.0243353131, 85.4686868],
             ),
-            Material::CaF2 => {
-                // Malitson (1963)
-                sellmeier3(
-                    l2,
-                    [0.5675888, 0.4710914, 3.8484723],
-                    [0.050263605_f64.powi(2), 0.1003909_f64.powi(2), 34.649040_f64.powi(2)],
-                )
-            }
+            Material::CaF2 => sellmeier3(
+                l2,
+                [0.5675888, 0.4710914, 3.8484723],
+                [
+                    0.050263605_f64.powi(2),
+                    0.1003909_f64.powi(2),
+                    34.649040_f64.powi(2),
+                ],
+            ),
             Material::Water => {
-                // Daimon & Masumura (2007), distilled water at 20 C
                 let n2 = 1.0
                     + 5.684027565e-1 * l2 / (l2 - 5.101829712e-3)
                     + 1.726177391e-1 * l2 / (l2 - 1.821153936e-2)
@@ -108,7 +153,6 @@ impl Material {
                 n2.max(1.0).sqrt()
             }
             Material::Diamond => {
-                // Peter (1923)
                 let n2 = 1.0
                     + 0.3306 * l2 / (l2 - 0.175_f64.powi(2))
                     + 4.3356 * l2 / (l2 - 0.106_f64.powi(2));
@@ -130,6 +174,15 @@ impl Material {
         }
     }
 
+    /// Group refractive index n_g(lambda) = n - lambda * dn/dlambda via central finite difference.
+    pub fn group_index(&self, lambda_nm: f64) -> f64 {
+        let h = 0.25;
+        let n = self.refractive_index(lambda_nm);
+        let dn_dl =
+            (self.refractive_index(lambda_nm + h) - self.refractive_index(lambda_nm - h)) / (2.0 * h);
+        n - lambda_nm * dn_dl
+    }
+
     /// Reference refractive index at Fraunhofer d-line (587.5618 nm).
     pub fn nd(&self) -> f64 {
         self.refractive_index(LAMBDA_D)
@@ -148,19 +201,30 @@ impl Material {
         }
     }
 
-    /// Glass tint RGBA for canvas rendering (subtle physical hint: crown cool cyan, flint amber/violet).
+    /// Sample dispersion curve (lambda_nm, n(lambda)) across [lam_min_nm, lam_max_nm].
+    pub fn sample_dispersion(&self, lam_min_nm: f64, lam_max_nm: f64, steps: usize) -> Vec<(f64, f64)> {
+        let n = steps.max(2);
+        (0..=n)
+            .map(|i| {
+                let lam = lam_min_nm + (lam_max_nm - lam_min_nm) * (i as f64 / n as f64);
+                (lam, self.refractive_index(lam))
+            })
+            .collect()
+    }
+
+    /// Glass tint RGBA for canvas rendering.
     pub fn display_tint(&self) -> [u8; 4] {
         match self {
             Material::Vacuum | Material::Air => [160, 200, 240, 20],
-            Material::NBk7 => [110, 195, 245, 52],
-            Material::NF2 => [160, 155, 245, 58],
-            Material::NSf11 => [210, 150, 255, 64],
-            Material::FusedSilica => [150, 225, 240, 46],
-            Material::NLak9 => [120, 215, 200, 56],
-            Material::CaF2 => [160, 240, 215, 44],
-            Material::Water => [70, 170, 245, 58],
-            Material::Diamond => [225, 240, 255, 72],
-            Material::Custom { .. } => [175, 205, 150, 52],
+            Material::NBk7 => [88, 196, 250, 56],
+            Material::NF2 => [155, 148, 250, 62],
+            Material::NSf11 => [205, 145, 255, 68],
+            Material::FusedSilica => [145, 230, 245, 48],
+            Material::NLak9 => [105, 220, 200, 58],
+            Material::CaF2 => [155, 242, 215, 46],
+            Material::Water => [64, 172, 248, 60],
+            Material::Diamond => [225, 242, 255, 76],
+            Material::Custom { .. } => [175, 210, 148, 54],
         }
     }
 }
@@ -171,35 +235,50 @@ fn sellmeier3(l2: f64, b: [f64; 3], c: [f64; 3]) -> f64 {
     n2.max(1.0).sqrt()
 }
 
-/// Exact Fresnel power reflectances (Rs, Rp) for a dielectric boundary from n1 to n2.
-/// `cos_i` >= 0 is cos(theta_i). Returns (1.0, 1.0) under Total Internal Reflection.
-pub fn fresnel_reflectance(n1: f64, n2: f64, cos_i: f64) -> (f64, f64, Option<f64>) {
+/// Exact Fresnel power reflectances (Rs, Rp), optional cos(theta_t), and reflection phase shift delta = delta_p - delta_s.
+pub fn fresnel_full(n1: f64, n2: f64, cos_i: f64) -> (f64, f64, Option<f64>, f64) {
     let cos_i = cos_i.clamp(0.0, 1.0);
     let sin2_i = (1.0 - cos_i * cos_i).max(0.0);
     let eta = n1 / n2;
     let sin2_t = eta * eta * sin2_i;
     if sin2_t >= 1.0 {
-        return (1.0, 1.0, None);
+        // Total Internal Reflection with exact TIR phase retardance (Fresnel rhomb physics!)
+        let root = (n1 * n1 * sin2_i - n2 * n2).max(0.0).sqrt();
+        let denom_s = (n1 * cos_i).max(1e-15);
+        let denom_p = (n2 * n2 * cos_i).max(1e-15);
+        let delta_s = -2.0 * (root / denom_s).atan();
+        let delta_p = -2.0 * ((n1 * root) / denom_p).atan();
+        return (1.0, 1.0, None, delta_p - delta_s);
     }
     let cos_t = (1.0 - sin2_t).sqrt();
 
-    let rs_num = n1 * cos_i - n2 * cos_t;
-    let rs_den = n1 * cos_i + n2 * cos_t;
-    let rs = if rs_den.abs() > 1e-15 {
-        (rs_num / rs_den).powi(2)
+    let rs_amp = if (n1 * cos_i + n2 * cos_t).abs() > 1e-15 {
+        (n1 * cos_i - n2 * cos_t) / (n1 * cos_i + n2 * cos_t)
+    } else {
+        -1.0
+    };
+    let rp_amp = if (n1 * cos_t + n2 * cos_i).abs() > 1e-15 {
+        (n2 * cos_i - n1 * cos_t) / (n2 * cos_i + n1 * cos_t)
     } else {
         1.0
     };
 
-    let rp_num = n1 * cos_t - n2 * cos_i;
-    let rp_den = n1 * cos_t + n2 * cos_i;
-    let rp = if rp_den.abs() > 1e-15 {
-        (rp_num / rp_den).powi(2)
+    let rs = (rs_amp * rs_amp).clamp(0.0, 1.0);
+    let rp = (rp_amp * rp_amp).clamp(0.0, 1.0);
+    // Relative reflection phase shift between p and s (0 or pi below critical angle)
+    let delta = if rs_amp * rp_amp < 0.0 {
+        std::f64::consts::PI
     } else {
-        1.0
+        0.0
     };
 
-    (rs.clamp(0.0, 1.0), rp.clamp(0.0, 1.0), Some(cos_t))
+    (rs, rp, Some(cos_t), delta)
+}
+
+/// Exact Fresnel power reflectances (Rs, Rp) and cos(theta_t) for a dielectric boundary from n1 to n2.
+pub fn fresnel_reflectance(n1: f64, n2: f64, cos_i: f64) -> (f64, f64, Option<f64>) {
+    let (rs, rp, ct, _) = fresnel_full(n1, n2, cos_i);
+    (rs, rp, ct)
 }
 
 /// Brewster's polarizing angle (radians) where Rp = 0 when going from n1 to n2.

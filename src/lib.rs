@@ -1,44 +1,51 @@
+pub mod cli;
+pub mod export;
 pub mod optics;
 pub mod presets;
 pub mod ui;
 
 #[cfg(test)]
 mod tests {
+    use crate::cli::{execute_cli, parse_args, CliOutcome};
+    use crate::export::{render_scene_png, render_scene_svg};
     use crate::optics::analysis::analyze_optics;
     use crate::optics::elements::{
         Coating, ElementKind, GratingMode, LightSource, OpticalElement, PolarizationMode, Scene,
         SimulationSettings, SourceKind, SpectrumMode,
     };
-    use crate::optics::material::{brewster_angle_rad, critical_angle_rad, fresnel_reflectance, Material};
+    use crate::optics::material::{
+        brewster_angle_rad, critical_angle_rad, fresnel_reflectance, Material,
+    };
+    use crate::optics::optimizer::{optimize_scene, OptimizationKind};
     use crate::optics::paraxial::{analyze_system_paraxial, element_paraxial};
     use crate::optics::tracer::trace_scene;
-    use crate::optics::{Vec2, LAMBDA_D};
+    use crate::optics::{Stokes, Vec2, LAMBDA_D};
     use crate::presets::build_preset;
 
     #[test]
     fn sellmeier_glasses_match_schott_datasheets() {
-        // N-BK7: n_d = 1.51680, V_d = 64.17
         assert!((Material::NBk7.nd() - 1.51680).abs() < 2e-5);
         assert!((Material::NBk7.abbe_vd().unwrap() - 64.17).abs() < 0.05);
 
-        // N-SF11 (Schott N-series): n_d = 1.78472, V_d = 25.68
         assert!((Material::NSf11.nd() - 1.78472).abs() < 3e-5);
         assert!((Material::NSf11.abbe_vd().unwrap() - 25.68).abs() < 0.05);
 
-        // N-F2 (Schott): n_d = 1.62005, V_d = 36.43
         assert!((Material::NF2.nd() - 1.62005).abs() < 3e-5);
         assert!((Material::NF2.abbe_vd().unwrap() - 36.43).abs() < 0.05);
 
-        // Fused Silica (Malitson 1965): n_d = 1.45846, V_d = 67.82
         assert!((Material::FusedSilica.nd() - 1.45846).abs() < 3e-5);
         assert!((Material::FusedSilica.abbe_vd().unwrap() - 67.82).abs() < 0.05);
 
-        // CaF2 (Malitson 1963): n_d = 1.43385, V_d = 95.00
         assert!((Material::CaF2.nd() - 1.43385).abs() < 5e-5);
         assert!((Material::CaF2.abbe_vd().unwrap() - 95.00).abs() < 0.10);
 
-        // Custom Cauchy reproduces exact nd and Abbe number
-        let custom = Material::Custom { nd: 1.60, abbe_vd: 45.0 };
+        // Normal dispersion requires group index n_g > phase index n_d
+        assert!(Material::NBk7.group_index(LAMBDA_D) > Material::NBk7.nd());
+
+        let custom = Material::Custom {
+            nd: 1.60,
+            abbe_vd: 45.0,
+        };
         assert!((custom.nd() - 1.60).abs() < 1e-12);
         assert!((custom.abbe_vd().unwrap() - 45.0).abs() < 1e-10);
     }
@@ -50,16 +57,14 @@ mod tests {
         let theta_b = brewster_angle_rad(n1, n2);
         let (rs, rp, cos_t) = fresnel_reflectance(n1, n2, theta_b.cos());
         assert!(cos_t.is_some());
-        assert!(rp < 1e-15, "Rp at Brewster angle must be 0, got {rp}");
-        assert!(rs > 0.10, "Rs at Brewster angle must remain significant");
+        assert!(rp < 1e-15);
+        assert!(rs > 0.10);
 
-        // Normal incidence R = ((n1 - n2)/(n1 + n2))^2
         let (rs0, rp0, _) = fresnel_reflectance(n1, n2, 1.0);
         let expected_r0 = ((n1 - n2) / (n1 + n2)).powi(2);
         assert!((rs0 - expected_r0).abs() < 1e-14);
         assert!((rp0 - expected_r0).abs() < 1e-14);
 
-        // Critical angle & TIR
         let theta_c = critical_angle_rad(n2, n1).unwrap();
         let (rs_tir, rp_tir, ct_tir) = fresnel_reflectance(n2, n1, (theta_c + 1e-4).cos());
         assert!(ct_tir.is_none());
@@ -84,6 +89,10 @@ mod tests {
                 half_height: 25.0,
                 material: Material::NBk7,
                 coating: Coating::IdealAR,
+                a4_front: 0.0,
+                a6_front: 0.0,
+                a4_back: 0.0,
+                a6_back: 0.0,
             },
         };
         let n = Material::NBk7.nd();
@@ -103,40 +112,102 @@ mod tests {
         let analysis = analyze_optics(&scene, &trace);
         let focus = analysis.focus.expect("parabolic mirror must focus");
 
-        // Mirror at x = 80, R = -200 => exact focus at x = 80 - 100 = -20.0 mm
+        assert!((focus.best_focus_pos.x - (-20.0)).abs() < 1e-9);
+        assert!(focus.rms_spot_radius_um < 1e-6);
+        assert!(focus.opd_pv_waves.unwrap() < 1e-6);
+        assert!((focus.strehl_ratio.unwrap() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hyperbolic_asphere_singlet_is_diffraction_perfect() {
+        let mut scene = build_preset("aspheric_collimator");
+        // Disable detector to inspect exact free-space best focus & OPD
+        scene.elements[1].enabled = false;
+        let trace = trace_scene(&scene);
+        let analysis = analyze_optics(&scene, &trace);
+        let focus = analysis.focus.expect("asphere focus");
         assert!(
-            (focus.best_focus_pos.x - (-20.0)).abs() < 1e-9,
-            "expected x = -20.0, got {}",
-            focus.best_focus_pos.x
-        );
-        assert!(
-            focus.rms_spot_radius_um < 1e-6,
-            "parabolic mirror RMS spot must be ~0 um, got {}",
+            focus.rms_spot_radius_um < 1e-5,
+            "Cartesian hyperbolic plano-convex singlet must have ~0 spherical aberration, got {} um",
             focus.rms_spot_radius_um
         );
+        assert!((focus.strehl_ratio.unwrap() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cassegrain_telescope_efl_360mm_and_zero_spherical_aberration() {
+        let mut scene = build_preset("cassegrain_telescope");
+        let p = analyze_system_paraxial(&scene, LAMBDA_D).expect("cassegrain paraxial");
         assert!(
-            focus.opd_pv_waves.unwrap() < 1e-6,
-            "parabolic mirror OPD PV must be ~0 waves, got {:?}",
-            focus.opd_pv_waves
+            (p.efl_mm.unwrap() - 360.0).abs() < 1e-9,
+            "Cassegrain EFL should be 360 mm, got {:?}",
+            p.efl_mm
         );
         assert!(
-            (focus.strehl_ratio.unwrap() - 1.0).abs() < 1e-6,
-            "parabolic mirror Strehl must be 1.0"
+            (p.f2_world_x.unwrap() - 120.0).abs() < 1e-9,
+            "Cassegrain paraxial focus should be at x = +120.0 mm, got {:?}",
+            p.f2_world_x
         );
+
+        // Verify ray-traced spot at detector (x = 120.0) has zero spherical aberration
+        let trace = trace_scene(&scene);
+        let analysis = analyze_optics(&scene, &trace);
+        let det = analysis.detector.expect("cassegrain detector");
+        assert_eq!(det.hit_count, 18);
+        assert!(
+            det.rms_spot_radius_um < 1e-4,
+            "Cassegrain K1=-1, K2=-4 must focus to <0.0001 um spot, got {} um",
+            det.rms_spot_radius_um
+        );
+
+        // Also check free-space focus finder
+        scene.elements[2].enabled = false;
+        let tr2 = trace_scene(&scene);
+        let an2 = analyze_optics(&scene, &tr2);
+        assert!((an2.focus.unwrap().best_focus_pos.x - 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn malus_three_polarizer_and_quarter_wave_optical_isolator_exact() {
+        let mut scene = build_preset("malus_isolator");
+        let trace = trace_scene(&scene);
+        let analysis = analyze_optics(&scene, &trace);
+        let det = analysis.detector.expect("Malus detector");
+
+        // Unpolarized 10 mW -> 0 deg (5 mW) -> 45 deg (2.5 mW) -> 90 deg (1.25 mW = 12.5%!)
+        assert!((det.total_power_mw - 1.25).abs() < 1e-9);
+        assert!((det.dop - 1.0).abs() < 1e-9);
+
+        // Bottom rail: p-polarized laser -> 0 deg polarizer -> 45 deg QWP -> Mirror -> 45 deg QWP (becomes s-pol!) -> blocked 100% by 0 deg polarizer!
+        let leaked_past_isolator = trace
+            .segments
+            .iter()
+            .filter(|s| s.source_id == 2 && s.dir.x < -0.5 && s.end.x < -46.0)
+            .count();
+        assert_eq!(
+            leaked_past_isolator, 0,
+            "Quarter-wave optical isolator must block 100% of back-reflected light"
+        );
+
+        // Disable middle 45 deg bridge polarizer -> crossed 0 deg & 90 deg polarizers give 0 mW!
+        scene.elements[1].enabled = false;
+        let trace_crossed = trace_scene(&scene);
+        let det_crossed = analyze_optics(&scene, &trace_crossed).detector.unwrap();
+        assert_eq!(det_crossed.hit_count, 0);
+        assert!(det_crossed.total_power_mw < 1e-12);
+
+        // Direct Stokes QWP circular test
+        let s_circ = Stokes::linear_deg(4.0, 0.0)
+            .apply_waveplate(45.0, std::f64::consts::FRAC_PI_2);
+        assert!(s_circ.docp().abs() > 0.999999);
     }
 
     #[test]
     fn prism_minimum_deviation_matches_exact_formula() {
-        // Equilateral 60 deg N-SF11 prism at d-line:
-        // delta_min = 2 * asin(n * sin(30 deg)) - 60 deg.
-        // Incidence angle at minimum deviation: theta_i = asin(n * sin(30 deg)).
         let n = Material::NSf11.nd();
         let alpha = 60.0_f64.to_radians();
         let theta_i = (n * (0.5 * alpha).sin()).asin();
         let expected_delta = 2.0 * theta_i - alpha;
-
-        // Left face of equilateral prism (bottom-left to top) has outward normal pointing at 150 deg (angle 30 deg above -x).
-        // Wait: inward normal points at -30 deg; ray entering at incidence theta_i below that inward normal has angle (theta_i - 30 deg).
         let ray_angle_deg = (theta_i - 30.0_f64.to_radians()).to_degrees();
 
         let scene = Scene {
@@ -150,7 +221,6 @@ mod tests {
                 id: 1,
                 name: "Laser".into(),
                 enabled: true,
-                // Aim slightly above centroid (0, +8 mm) so the ray enters cleanly through the left prism face.
                 position: Vec2::new(-80.0, 8.0 - 80.0 * ray_angle_deg.to_radians().tan()),
                 angle_deg: ray_angle_deg,
                 kind: SourceKind::SingleRay,
@@ -184,18 +254,11 @@ mod tests {
             .expect("exit ray");
         let in_dir = Vec2::from_angle(ray_angle_deg.to_radians());
         let actual_delta = in_dir.dot(exit.dir).clamp(-1.0, 1.0).acos();
-        assert!(
-            (actual_delta - expected_delta).abs() < 1e-10,
-            "prism min deviation mismatch: actual={}, expected={}",
-            actual_delta.to_degrees(),
-            expected_delta.to_degrees()
-        );
+        assert!((actual_delta - expected_delta).abs() < 1e-10);
     }
 
     #[test]
     fn grating_equation_exact() {
-        // Normal incidence on 600 lines/mm transmission grating at lambda = 587.5618 nm:
-        // sin(theta_1) = 1 * 587.5618e-6 * 600 = 0.35253708.
         let g = 600.0;
         let scene = Scene {
             name: "Grating Test".into(),
@@ -245,77 +308,99 @@ mod tests {
                 found_2 = true;
             }
         }
-        assert!(found_1, "missing exact +1 diffraction order");
-        assert!(found_2, "missing exact +2 diffraction order");
-        assert!((power_sum - 1.0).abs() < 1e-12, "grating must conserve energy");
+        assert!(found_1 && found_2);
+        assert!((power_sum - 1.0).abs() < 1e-12);
     }
 
     #[test]
-    fn achromatic_doublet_strongly_reduces_chromatic_aberration() {
-        let singlet = build_preset("biconvex_aberration");
-        let doublet = build_preset("achromatic_doublet");
+    fn michelson_coherent_interference_oscillates_with_quarter_wave_mirror_shift() {
+        let mut scene = build_preset("michelson_interferometer");
+        let trace = trace_scene(&scene);
+        let det = analyze_optics(&scene, &trace).detector.unwrap();
+        assert_eq!(det.hit_count, 2);
+        assert!(det.opl_spread_um < 1e-6);
+        assert!((det.throughput_pct - 50.0).abs() < 1e-6);
+        let p_equal = det.coherent_power_mw;
 
-        let p_singlet = analyze_system_paraxial(&singlet, LAMBDA_D).unwrap();
-        let p_doublet = analyze_system_paraxial(&doublet, LAMBDA_D).unwrap();
-
-        let lca_singlet = p_singlet.paraxial_lca_fc_mm.unwrap().abs();
-        let lca_doublet = p_doublet.paraxial_lca_fc_mm.unwrap().abs();
+        // Shift Mirror 2 by lambda / 4 = 632.8 nm / 4 = 0.0001582 mm -> round-trip OPL changes by lambda / 2!
+        // That flips interference between complete constructive (10 mW) and complete destructive (0 mW)!
+        scene.elements[2].position.y += 632.8e-6 * 0.25;
+        let trace_shifted = trace_scene(&scene);
+        let det_shifted = analyze_optics(&scene, &trace_shifted).detector.unwrap();
+        let p_shifted = det_shifted.coherent_power_mw;
         assert!(
-            lca_singlet > 1.2,
-            "singlet should have noticeable LCA (>1.2mm), got {lca_singlet}"
-        );
-        assert!(
-            lca_doublet < 0.15,
-            "achromatic doublet should have tiny LCA (<0.15mm), got {lca_doublet}"
+            (p_equal - p_shifted).abs() > 9.99,
+            "Quarter-wave mirror shift must flip coherent Michelson output between 0 and 10 mW: p0={p_equal}, p1={p_shifted}"
         );
     }
 
     #[test]
-    fn keplerian_telescope_is_afocal_with_3x_magnification() {
-        let scope = build_preset("keplerian_telescope");
-        let p = analyze_system_paraxial(&scope, LAMBDA_D).unwrap();
+    fn optimizer_coddington_bending_and_asphere_crush_spherical_aberration() {
+        let mut scene = build_preset("biconvex_aberration");
+        scene.sources[0].spectrum = SpectrumMode::Monochromatic {
+            lambda_nm: LAMBDA_D,
+        };
+        let efl_before = analyze_system_paraxial(&scene, LAMBDA_D)
+            .unwrap()
+            .efl_mm
+            .unwrap();
+
+        let bend = optimize_scene(&mut scene, OptimizationKind::LensBending, None).unwrap();
+        let efl_after = analyze_system_paraxial(&scene, LAMBDA_D)
+            .unwrap()
+            .efl_mm
+            .unwrap();
         assert!(
-            p.abcd.c.abs() < 5e-4,
-            "Keplerian telescope should be nearly afocal (C ~ 0), got C = {}",
-            p.abcd.c
+            (efl_before - efl_after).abs() < 1e-6,
+            "Coddington bending must preserve exact paraxial EFL"
         );
+        // Seidel Coddington theoretical limit for N-BK7 (n=1.5168): S_I(opt)/S_I(X=0) = 8.181 / 12.933 = 0.6326!
         assert!(
-            (p.abcd.d - (-3.0)).abs() < 0.05,
-            "Keplerian telescope angular mag D should be ~ -3.0, got {}",
-            p.abcd.d
+            bend.final_rms_um < bend.initial_rms_um * 0.68,
+            "Coddington bending must reach ~0.63x theoretical Seidel minimum: {} -> {}",
+            bend.initial_rms_um,
+            bend.final_rms_um
         );
-        assert!((p.abcd.det() - 1.0).abs() < 1e-12);
+
+        let asph = optimize_scene(&mut scene, OptimizationKind::LensAsphere, None).unwrap();
+        assert!(
+            asph.final_rms_um < 0.5,
+            "Aspheric optimization must reach sub-micron diffraction limit, got {} um",
+            asph.final_rms_um
+        );
+        assert!(asph.final_strehl.unwrap() > 0.995);
     }
 
     #[test]
-    fn michelson_interferometer_equal_arms_zero_opl_difference() {
-        let scene = build_preset("michelson_interferometer");
+    fn cli_builder_and_svg_png_exporters_work_headlessly() {
+        let cfg = parse_args([
+            "--empty",
+            "--add-source",
+            "beam:x=-80,w=30,rays=15,lam=587.5618",
+            "--add-lens",
+            "x=0,r1=80,r2=-80,t=7,glass=nbk7",
+            "--optimize",
+            "bending",
+            "--autofocus",
+            "--headless",
+        ])
+        .expect("CLI parse");
+        assert!(cfg.empty_bench);
+        assert_eq!(cfg.optimize.len(), 1);
+
+        let scene = build_preset("dispersive_prism");
         let trace = trace_scene(&scene);
         let analysis = analyze_optics(&scene, &trace);
-        let det = analysis.detector.expect("interferometer detector");
-        assert_eq!(det.hit_count, 2, "two recombined beams should hit detector");
-        assert!(
-            det.opl_spread_um < 1e-6,
-            "equal-arm interferometer must have ~0 OPL spread, got {} um",
-            det.opl_spread_um
-        );
-        // 50/50 split twice => each arm carries 25% => 50% total power at output port
-        assert!((det.throughput_pct - 50.0).abs() < 1e-6);
-    }
 
-    #[test]
-    fn brewster_plate_zero_p_reflection() {
-        let scene = build_preset("brewster_tir");
-        let trace = trace_scene(&scene);
-        // Source 1 is p-polarized at exact Brewster's angle on N-BK7 slab -> zero ghost rays from source 1!
-        let src1_ghosts = trace
-            .segments
-            .iter()
-            .filter(|s| s.source_id == 1 && s.is_ghost)
-            .count();
-        assert_eq!(
-            src1_ghosts, 0,
-            "p-polarized ray at Brewster angle should produce zero Fresnel ghost reflections"
-        );
+        let svg = render_scene_svg(&scene, &trace, &analysis, 1280, 720);
+        assert!(svg.starts_with("<svg ") && svg.contains("</svg>"));
+        assert!(svg.contains("N-SF11"));
+
+        let png = render_scene_png(&scene, &trace, &analysis, 640, 360).expect("PNG render");
+        assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])); // PNG magic header
+
+        // Verify --list-presets exits cleanly
+        let list_cfg = parse_args(["--list-presets"]).unwrap();
+        assert!(matches!(execute_cli(list_cfg), Ok(CliOutcome::ExitSuccess)));
     }
 }

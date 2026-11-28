@@ -1,12 +1,19 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 
 use crate::optics::analysis::OpticalAnalysis;
-use crate::optics::elements::{ElementKind, LightSource, OpticalElement, Scene, SourceKind};
+use crate::optics::elements::{
+    ElementKind, LightSource, OpticalElement, PolarizerKind, Scene, SourceKind,
+};
 use crate::optics::geometry::{
-    conic_sag, effective_lens_half_height, prism_vertices_local, sample_conic_arc,
+    conic_sag, effective_lens_half_height, effective_lens_half_height_asph, prism_vertices_local,
+    sample_conic_arc, sample_surface_arc, Asphere,
 };
 use crate::optics::tracer::TraceResult;
 use crate::optics::{wavelength_to_rgb, Vec2};
+use crate::ui::theme::{
+    draw_glass_panel, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, BG_CANVAS,
+    BORDER_GLASS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectedItem {
@@ -14,16 +21,26 @@ pub enum SelectedItem {
     Element(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BenchTool {
+    #[default]
+    SelectMove,
+    RulerProtractor,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CanvasView {
-    /// World point (mm) at the center of the canvas.
     pub center: Vec2,
-    /// Pixels per millimeter.
     pub px_per_mm: f64,
     pub show_grid: bool,
     pub show_cardinal: bool,
     pub show_normals: bool,
+    pub show_wavefronts: bool,
+    pub show_telemetry_hud: bool,
     pub snap_grid: bool,
+    pub tool: BenchTool,
+    /// Persistent engineering caliper measurement endpoints in world mm.
+    pub ruler_pts: Option<(Vec2, Vec2)>,
 }
 
 impl Default for CanvasView {
@@ -34,7 +51,11 @@ impl Default for CanvasView {
             show_grid: true,
             show_cardinal: true,
             show_normals: false,
+            show_wavefronts: false,
+            show_telemetry_hud: true,
             snap_grid: true,
+            tool: BenchTool::SelectMove,
+            ruler_pts: None,
         }
     }
 }
@@ -52,7 +73,6 @@ impl CanvasView {
         Vec2::new(wx, wy)
     }
 
-    /// Frame all sources, elements, and focus points inside `rect`.
     pub fn fit_scene(&mut self, scene: &Scene, analysis: &OpticalAnalysis, rect: Rect) {
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -70,11 +90,13 @@ impl CanvasView {
             include(s.position, 25.0);
         }
         for e in &scene.elements {
-            let pad = element_visual_radius(e);
-            include(e.position, pad);
+            include(e.position, element_visual_radius(e));
         }
         if let Some(f) = &analysis.focus {
-            if f.best_focus_pos.x.abs() < 800.0 && f.best_focus_pos.y.abs() < 800.0 {
+            if f.marginal_na > 0.02
+                && f.best_focus_pos.x.abs() < 400.0
+                && f.best_focus_pos.y.abs() < 400.0
+            {
                 include(f.best_focus_pos, 25.0);
             }
         }
@@ -88,9 +110,9 @@ impl CanvasView {
         self.center = Vec2::new(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
         let span_x = (max_x - min_x).max(60.0);
         let span_y = (max_y - min_y).max(60.0);
-        let zx = (rect.width().max(200.0) as f64 * 0.82) / span_x;
-        let zy = (rect.height().max(200.0) as f64 * 0.82) / span_y;
-        self.px_per_mm = zx.min(zy).clamp(0.25, 40.0);
+        let zx = (rect.width().max(200.0) as f64 * 0.80) / span_x;
+        let zy = (rect.height().max(200.0) as f64 * 0.78) / span_y;
+        self.px_per_mm = zx.min(zy).clamp(0.25, 45.0);
     }
 }
 
@@ -101,6 +123,7 @@ pub enum DragMode {
     Pan,
     Move(SelectedItem),
     Rotate(SelectedItem),
+    Measure,
 }
 
 #[derive(Default)]
@@ -110,7 +133,13 @@ pub struct CanvasInteraction {
     pub last_rect: Option<Rect>,
 }
 
-/// Render the interactive 2D optical bench canvas. Returns true if the scene was mutated.
+pub struct CanvasOutcome {
+    pub mutated: bool,
+    pub push_undo_before_drag: bool,
+    pub fit_requested: bool,
+}
+
+/// Render the interactive 2D optical bench canvas with Obsidian Glass HUDs.
 pub fn draw_optical_canvas(
     ui: &mut egui::Ui,
     scene: &mut Scene,
@@ -119,16 +148,21 @@ pub fn draw_optical_canvas(
     view: &mut CanvasView,
     selected: &mut Option<SelectedItem>,
     interaction: &mut CanvasInteraction,
-) -> bool {
-    let mut mutated = false;
+) -> CanvasOutcome {
+    let mut outcome = CanvasOutcome {
+        mutated: false,
+        push_undo_before_drag: false,
+        fit_requested: false,
+    };
+
     let avail = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
     interaction.last_rect = Some(rect);
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 14, 20));
+    painter.rect_filled(rect, 0.0, BG_CANVAS);
 
-    // Handle scroll zoom centered on pointer
+    // Scroll zoom centered on pointer
     if response.hovered() {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.01 {
@@ -137,13 +171,12 @@ pub fn draw_optical_canvas(
                 .unwrap_or(rect.center());
             let before = view.screen_to_world(rect, pointer_pos);
             let factor = (scroll_y as f64 * 0.0022).exp();
-            view.px_per_mm = (view.px_per_mm * factor).clamp(0.2, 80.0);
+            view.px_per_mm = (view.px_per_mm * factor).clamp(0.2, 85.0);
             let after = view.screen_to_world(rect, pointer_pos);
             view.center = view.center + (before - after);
         }
     }
 
-    // Pointer interaction: pan, select, move, rotate
     let pointer_pos = response.interact_pointer_pos();
     if response.drag_started_by(egui::PointerButton::Middle)
         || response.drag_started_by(egui::PointerButton::Secondary)
@@ -151,22 +184,33 @@ pub fn draw_optical_canvas(
         interaction.drag = DragMode::Pan;
     } else if response.drag_started_by(egui::PointerButton::Primary) {
         if let Some(p) = pointer_pos {
-            let w = view.screen_to_world(rect, p);
-            if let Some(sel) = *selected {
-                if let Some(handle_pos) = rotation_handle_screen(*selected, scene, view, rect) {
-                    if handle_pos.distance(p) <= 12.0 {
-                        interaction.drag = DragMode::Rotate(sel);
-                    }
+            let w = snap_measurement_point(view.screen_to_world(rect, p), scene, analysis, view);
+            match view.tool {
+                BenchTool::RulerProtractor => {
+                    interaction.drag = DragMode::Measure;
+                    view.ruler_pts = Some((w, w));
                 }
-            }
-            if interaction.drag == DragMode::None {
-                if let Some((hit_item, item_pos)) = pick_item(scene, view, rect, p) {
-                    *selected = Some(hit_item);
-                    interaction.drag = DragMode::Move(hit_item);
-                    interaction.drag_offset_world = item_pos - w;
-                } else {
-                    // Drag empty space pans if no object under cursor
-                    interaction.drag = DragMode::Pan;
+                BenchTool::SelectMove => {
+                    if let Some(sel) = *selected {
+                        if let Some(handle_pos) = rotation_handle_screen(*selected, scene, view, rect)
+                        {
+                            if handle_pos.distance(p) <= 13.0 {
+                                interaction.drag = DragMode::Rotate(sel);
+                                outcome.push_undo_before_drag = true;
+                            }
+                        }
+                    }
+                    if interaction.drag == DragMode::None {
+                        let w_raw = view.screen_to_world(rect, p);
+                        if let Some((hit_item, item_pos)) = pick_item(scene, view, rect, p) {
+                            *selected = Some(hit_item);
+                            interaction.drag = DragMode::Move(hit_item);
+                            interaction.drag_offset_world = item_pos - w_raw;
+                            outcome.push_undo_before_drag = true;
+                        } else {
+                            interaction.drag = DragMode::Pan;
+                        }
+                    }
                 }
             }
         }
@@ -178,6 +222,15 @@ pub fn draw_optical_canvas(
                 let delta = response.drag_delta();
                 view.center.x -= (delta.x as f64) / view.px_per_mm;
                 view.center.y += (delta.y as f64) / view.px_per_mm;
+            }
+            DragMode::Measure => {
+                if let Some(p) = pointer_pos {
+                    let w2 =
+                        snap_measurement_point(view.screen_to_world(rect, p), scene, analysis, view);
+                    if let Some((w1, _)) = view.ruler_pts {
+                        view.ruler_pts = Some((w1, w2));
+                    }
+                }
             }
             DragMode::Move(item) => {
                 if let Some(p) = pointer_pos {
@@ -191,7 +244,7 @@ pub fn draw_optical_canvas(
                         };
                     }
                     set_item_position(scene, item, target);
-                    mutated = true;
+                    outcome.mutated = true;
                 }
             }
             DragMode::Rotate(item) => {
@@ -205,7 +258,7 @@ pub fn draw_optical_canvas(
                                 deg = (deg * 2.0).round() * 0.5;
                             }
                             set_item_angle(scene, item, deg);
-                            mutated = true;
+                            outcome.mutated = true;
                         }
                     }
                 }
@@ -220,7 +273,11 @@ pub fn draw_optical_canvas(
 
     if response.clicked_by(egui::PointerButton::Primary) {
         if let Some(p) = pointer_pos {
-            *selected = pick_item(scene, view, rect, p).map(|(item, _)| item);
+            if view.tool == BenchTool::RulerProtractor {
+                view.ruler_pts = None;
+            } else {
+                *selected = pick_item(scene, view, rect, p).map(|(item, _)| item);
+            }
         }
     }
     if response.double_clicked() {
@@ -233,7 +290,7 @@ pub fn draw_optical_canvas(
     }
     draw_optical_axis(&painter, rect, view);
 
-    // 2. Optical elements (under rays so glass fills sit beneath luminous beams)
+    // 2. Optical elements
     for el in &scene.elements {
         let is_sel = *selected == Some(SelectedItem::Element(el.id));
         draw_element(&painter, rect, view, el, is_sel);
@@ -245,7 +302,7 @@ pub fn draw_optical_canvas(
         draw_source(&painter, rect, view, src, is_sel);
     }
 
-    // 4. Ray segments (ghosts first, primary bright rays on top)
+    // 4. Traced rays + optional iso-OPL wavefront crests
     let hover_ray = if response.hovered() {
         ui.input(|i| i.pointer.hover_pos())
             .and_then(|p| find_hovered_ray(trace, view, rect, p))
@@ -260,6 +317,8 @@ pub fn draw_optical_canvas(
         .fold(0.0_f64, f64::max)
         .max(1e-9);
 
+    let wf_step_mm = (26.0 / view.px_per_mm).clamp(4.0, 60.0);
+
     for (idx, seg) in trace.segments.iter().enumerate() {
         let p0 = view.world_to_screen(rect, seg.start);
         let p1 = view.world_to_screen(rect, seg.end);
@@ -270,7 +329,7 @@ pub fn draw_optical_canvas(
         if hovered {
             painter.line_segment(
                 [p0, p1],
-                Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                Stroke::new(4.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 115)),
             );
             painter.line_segment([p0, p1], Stroke::new(2.2_f32, Color32::from_rgb(r, g, b)));
         } else if seg.is_ghost {
@@ -280,17 +339,35 @@ pub fn draw_optical_canvas(
                 Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(r, g, b, a)),
             );
         } else {
-            // Subtle outer glow + sharp luminous core
-            let glow_a = (p_norm * 55.0).round() as u8;
-            let core_a = (120.0 + p_norm * 135.0).round() as u8;
+            let glow_a = (p_norm * 58.0).round() as u8;
+            let core_a = (125.0 + p_norm * 130.0).round() as u8;
             painter.line_segment(
                 [p0, p1],
-                Stroke::new(3.6_f32, Color32::from_rgba_unmultiplied(r, g, b, glow_a)),
+                Stroke::new(3.8_f32, Color32::from_rgba_unmultiplied(r, g, b, glow_a)),
             );
             painter.line_segment(
                 [p0, p1],
-                Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(r, g, b, core_a)),
+                Stroke::new(1.45_f32, Color32::from_rgba_unmultiplied(r, g, b, core_a)),
             );
+
+            // Iso-OPL wavefront markers perpendicular to ray propagation!
+            if view.show_wavefronts && seg.opl_end_mm > seg.opl_start_mm + 1e-6 {
+                let perp = seg.dir.perp_ccw();
+                let tick_half = (3.0 / view.px_per_mm).max(0.4);
+                let mut opl_k = (seg.opl_start_mm / wf_step_mm).ceil() * wf_step_mm;
+                let n_med = seg.n_medium.max(1.0);
+                while opl_k < seg.opl_end_mm {
+                    let dist = (opl_k - seg.opl_start_mm) / n_med;
+                    let wp = seg.start + seg.dir * dist;
+                    let wa = view.world_to_screen(rect, wp - perp * tick_half);
+                    let wb = view.world_to_screen(rect, wp + perp * tick_half);
+                    painter.line_segment(
+                        [wa, wb],
+                        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(235, 248, 255, 130)),
+                    );
+                    opl_k += wf_step_mm;
+                }
+            }
         }
     }
 
@@ -301,44 +378,191 @@ pub fn draw_optical_canvas(
         painter.circle_filled(p, 2.8, Color32::from_rgba_unmultiplied(r, g, b, 235));
     }
 
-    // 6. Optional surface normals
+    // 6. Surface normals
     if view.show_normals {
-        let n_col = Color32::from_rgba_unmultiplied(255, 195, 75, 175);
+        let n_col = Color32::from_rgba_unmultiplied(251, 191, 36, 180);
         for nm in &trace.normals {
             let p0 = view.world_to_screen(rect, nm.pos);
-            let p1 = view.world_to_screen(rect, nm.pos + nm.normal * (12.0 / view.px_per_mm).max(4.0));
+            let p1 = view.world_to_screen(
+                rect,
+                nm.pos + nm.normal * (12.0 / view.px_per_mm).max(4.0),
+            );
             painter.line_segment([p0, p1], Stroke::new(1.1_f32, n_col));
         }
     }
 
-    // 7. Paraxial Cardinal Planes (H1, H2, F1, F2) and Best Focus Marker
+    // 7. Cardinal planes & Best Focus
     if view.show_cardinal {
         draw_cardinal_overlays(&painter, rect, view, analysis);
     }
 
-    // 8. Selection rotation handle
-    if let Some(handle) = rotation_handle_screen(*selected, scene, view, rect) {
-        if let Some(item) = *selected {
-            if let Some(w_orig) = get_item_position(scene, item) {
-                let s_orig = view.world_to_screen(rect, w_orig);
-                painter.line_segment(
-                    [s_orig, handle],
-                    Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(250, 204, 21, 170)),
-                );
-                painter.circle_filled(handle, 5.5, Color32::from_rgb(250, 204, 21));
-                painter.circle_stroke(handle, 5.5, Stroke::new(1.2_f32, Color32::BLACK));
+    // 8. Engineering Ruler & Protractor Overlay
+    if let Some((a, b)) = view.ruler_pts {
+        draw_ruler_overlay(&painter, rect, view, a, b);
+    }
+
+    // 9. Rotation handle for selected item
+    if view.tool == BenchTool::SelectMove {
+        if let Some(handle) = rotation_handle_screen(*selected, scene, view, rect) {
+            if let Some(item) = *selected {
+                if let Some(w_orig) = get_item_position(scene, item) {
+                    let s_orig = view.world_to_screen(rect, w_orig);
+                    painter.line_segment(
+                        [s_orig, handle],
+                        Stroke::new(1.2_f32, ACCENT_AMBER.gamma_multiply(0.75)),
+                    );
+                    painter.circle_filled(handle, 5.5, ACCENT_AMBER);
+                    painter.circle_stroke(handle, 5.5, Stroke::new(1.2_f32, Color32::BLACK));
+                }
             }
         }
     }
 
-    // 9. Bottom-left live coordinate / ray probe HUD + scale bar
+    // 10. Floating Obsidian Glass Telemetry & Ray-Probe HUDs
+    if view.show_telemetry_hud {
+        draw_top_right_telemetry_glass(&painter, rect, analysis);
+    }
     draw_hud_overlay(&painter, rect, view, ui, trace, hover_ray);
 
-    mutated
+    // 11. Floating top-left overlay pill controls inside canvas
+    let overlay_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x + 10.0, rect.min.y + 10.0),
+        EguiVec2::new(382.0, 28.0),
+    );
+    draw_glass_panel(&painter, overlay_rect, BORDER_GLASS, 7);
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(overlay_rect.shrink2(EguiVec2::new(6.0, 3.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child_ui.spacing_mut().item_spacing.x = 4.0;
+    child_ui.toggle_value(&mut view.show_grid, "Grid");
+    child_ui.toggle_value(&mut view.show_cardinal, "H/F");
+    child_ui
+        .toggle_value(&mut view.show_wavefronts, "Waves")
+        .on_hover_text("Show iso-OPL wavefront phase crests [W]");
+    child_ui.toggle_value(&mut view.show_normals, "Normals");
+    if child_ui
+        .toggle_value(&mut scene.settings.trace_fresnel_ghosts, "Ghosts")
+        .changed()
+    {
+        outcome.mutated = true;
+    }
+    child_ui.toggle_value(&mut view.snap_grid, "Snap");
+    if child_ui.button("Fit").on_hover_text("Fit View [F]").clicked() {
+        outcome.fit_requested = true;
+    }
+
+    outcome
+}
+
+fn snap_measurement_point(
+    raw: Vec2,
+    scene: &Scene,
+    analysis: &OpticalAnalysis,
+    view: &CanvasView,
+) -> Vec2 {
+    let tol_mm = 9.0 / view.px_per_mm;
+    let mut best = (tol_mm, raw);
+
+    let mut check = |pt: Vec2| {
+        let d = (pt - raw).norm();
+        if d < best.0 {
+            best = (d, pt);
+        }
+    };
+
+    check(Vec2::ZERO);
+    for s in &scene.sources {
+        check(s.position);
+    }
+    for e in &scene.elements {
+        check(e.position);
+    }
+    if let Some(f) = &analysis.focus {
+        check(f.best_focus_pos);
+    }
+    if let Some(p) = &analysis.paraxial {
+        if let Some(x) = p.f2_world_x {
+            check(Vec2::new(x, 0.0));
+        }
+        if let Some(x) = p.f1_world_x {
+            check(Vec2::new(x, 0.0));
+        }
+    }
+    best.1
+}
+
+fn draw_ruler_overlay(
+    painter: &egui::Painter,
+    rect: Rect,
+    view: &CanvasView,
+    a: Vec2,
+    b: Vec2,
+) {
+    let pa = view.world_to_screen(rect, a);
+    let pb = view.world_to_screen(rect, b);
+    let col = ACCENT_EMERALD;
+    draw_dashed_line(painter, pa, pb, Stroke::new(1.8_f32, col), 6.0, 4.0);
+    painter.circle_filled(pa, 4.0, col);
+    painter.circle_filled(pb, 4.0, col);
+
+    let d = b - a;
+    let dist = d.norm();
+    if dist > 1e-4 {
+        let ang = d.angle().to_degrees();
+        let mid = Pos2::new(0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y) - 14.0);
+        let label = format!(
+            "L = {:.3} mm  (Δx {:+.2}, Δy {:+.2} mm)  θ = {:+.2}°",
+            dist, d.x, d.y, ang
+        );
+        let galley =
+            painter.layout_no_wrap(label, egui::FontId::monospace(10.5), TEXT_PRIMARY);
+        let box_r = Rect::from_center_size(mid, galley.size() + EguiVec2::new(14.0, 8.0));
+        draw_glass_panel(painter, box_r, ACCENT_EMERALD, 6);
+        painter.galley(box_r.min + EguiVec2::new(7.0, 4.0), galley, Color32::WHITE);
+    }
+}
+
+fn draw_top_right_telemetry_glass(
+    painter: &egui::Painter,
+    rect: Rect,
+    analysis: &OpticalAnalysis,
+) {
+    let mut items: Vec<String> = Vec::new();
+    if let Some(p) = &analysis.paraxial {
+        if let Some(efl) = p.efl_mm {
+            items.push(format!("EFL {:+.2} mm", efl));
+        } else if let Some(mag) = p.afocal_angular_mag {
+            items.push(format!("Afocal {:+.2}×", mag));
+        }
+    }
+    if let Some(f) = &analysis.focus {
+        items.push(format!("RMS {:.2} μm", f.rms_spot_radius_um));
+        if let Some(st) = f.strehl_ratio {
+            items.push(format!("Strehl {:.3}", st));
+        }
+    }
+    if let Some(d) = &analysis.detector {
+        if d.hit_count > 0 {
+            items.push(format!("Det {:.2} mW ({:.0}%)", d.total_power_mw, d.throughput_pct));
+        }
+    }
+    if items.is_empty() {
+        return;
+    }
+
+    let text = items.join("  ·  ");
+    let galley = painter.layout_no_wrap(text, egui::FontId::monospace(10.5), ACCENT_CYAN);
+    let box_rect = Rect::from_min_size(
+        Pos2::new(rect.max.x - galley.size().x - 26.0, rect.min.y + 10.0),
+        galley.size() + EguiVec2::new(16.0, 10.0),
+    );
+    draw_glass_panel(painter, box_rect, BORDER_GLASS, 7);
+    painter.galley(box_rect.min + EguiVec2::new(8.0, 5.0), galley, Color32::WHITE);
 }
 
 fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
-    // Choose a nice metric step (1, 2, 5, 10, 20, 50, 100 mm) targeting ~65 px spacing.
     let raw_step = 65.0 / view.px_per_mm;
     let pow10 = 10.0_f64.powf(raw_step.log10().floor());
     let mult = raw_step / pow10;
@@ -356,12 +580,10 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
     let tl = view.screen_to_world(rect, rect.min);
     let br = view.screen_to_world(rect, rect.max);
 
-    let minor_col = Color32::from_rgba_unmultiplied(120, 145, 180, 14);
-    let major_col = Color32::from_rgba_unmultiplied(130, 160, 200, 34);
-    let text_col = Color32::from_rgb(95, 112, 134);
+    let minor_col = Color32::from_rgba_unmultiplied(120, 145, 180, 13);
+    let major_col = Color32::from_rgba_unmultiplied(130, 160, 200, 32);
     let font = egui::FontId::monospace(9.5);
 
-    // Minor lines
     let mut x = (tl.x / minor).floor() * minor;
     while x <= br.x {
         let sx = view.world_to_screen(rect, Vec2::new(x, 0.0)).x;
@@ -381,7 +603,6 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
         y += minor;
     }
 
-    // Major lines + mm tick labels
     let mut xm = (tl.x / major).floor() * major;
     while xm <= br.x {
         let sx = view.world_to_screen(rect, Vec2::new(xm, 0.0)).x;
@@ -389,7 +610,7 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
             [Pos2::new(sx, rect.min.y), Pos2::new(sx, rect.max.y)],
             Stroke::new(1.0_f32, major_col),
         );
-        if sx > rect.min.x + 28.0 && sx < rect.max.x - 16.0 {
+        if sx > rect.min.x + 400.0 && sx < rect.max.x - 24.0 {
             let label = if major >= 1.0 {
                 format!("{:.0}", xm)
             } else {
@@ -400,7 +621,7 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
                 egui::Align2::LEFT_TOP,
                 label,
                 font.clone(),
-                text_col,
+                TEXT_MUTED,
             );
         }
         xm += major;
@@ -413,7 +634,7 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
             [Pos2::new(rect.min.x, sy), Pos2::new(rect.max.x, sy)],
             Stroke::new(1.0_f32, major_col),
         );
-        if sy > rect.min.y + 18.0 && sy < rect.max.y - 26.0 {
+        if sy > rect.min.y + 44.0 && sy < rect.max.y - 36.0 {
             let label = if major >= 1.0 {
                 format!("{:.0}", ym)
             } else {
@@ -424,7 +645,7 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
                 egui::Align2::LEFT_BOTTOM,
                 label,
                 font.clone(),
-                text_col,
+                TEXT_MUTED,
             );
         }
         ym += major;
@@ -447,7 +668,7 @@ fn draw_optical_axis(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
     if origin.x >= rect.min.x && origin.x <= rect.max.x {
         painter.line_segment(
             [Pos2::new(origin.x, rect.min.y), Pos2::new(origin.x, rect.max.y)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 180, 220, 32)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 180, 220, 30)),
         );
     }
 }
@@ -465,7 +686,7 @@ fn draw_source(
     let accent = if !src.enabled {
         Color32::from_rgb(90, 95, 105)
     } else if selected {
-        Color32::from_rgb(250, 204, 21)
+        ACCENT_AMBER
     } else {
         Color32::from_rgb(r, g, b)
     };
@@ -476,7 +697,6 @@ fn draw_source(
         SourceKind::PointFan { .. } | SourceKind::SingleRay => 4.5,
     };
 
-    // Emitter aperture bar
     let p_top = view.world_to_screen(rect, src.position + perp * half_w_mm);
     let p_bot = view.world_to_screen(rect, src.position - perp * half_w_mm);
     let back_mm = (10.0 / view.px_per_mm).clamp(3.0, 14.0);
@@ -485,11 +705,10 @@ fn draw_source(
 
     painter.add(egui::Shape::convex_polygon(
         vec![b_bot, p_bot, p_top, b_top],
-        Color32::from_rgba_unmultiplied(32, 42, 56, 220),
-        Stroke::new(if selected { 2.0 } else { 1.3_f32 }, accent),
+        Color32::from_rgba_unmultiplied(26, 36, 52, 228),
+        Stroke::new(if selected { 2.1_f32 } else { 1.3_f32 }, accent),
     ));
 
-    // Direction chevron
     let tip = view.world_to_screen(rect, src.position + dir * (back_mm * 0.85));
     painter.line_segment([center, tip], Stroke::new(1.6_f32, accent));
     painter.circle_filled(center, 3.0, accent);
@@ -499,7 +718,7 @@ fn draw_source(
         egui::Align2::CENTER_BOTTOM,
         &src.name,
         egui::FontId::proportional(10.5),
-        Color32::from_rgb(195, 210, 230),
+        TEXT_SECONDARY,
     );
 }
 
@@ -512,9 +731,9 @@ fn draw_element(
 ) {
     let dim_alpha = if el.enabled { 1.0 } else { 0.35 };
     let sel_stroke = if selected {
-        Color32::from_rgb(250, 204, 21)
+        ACCENT_AMBER
     } else {
-        Color32::from_rgb(130, 185, 230)
+        Color32::from_rgb(125, 200, 248)
     };
 
     let to_scr = |local: Vec2| view.world_to_screen(rect, el.local_to_world(local));
@@ -524,31 +743,49 @@ fn draw_element(
             radius,
             conic,
             half_height,
+            hole_half_height,
             ..
         } => {
             let h = half_height.max(0.5);
-            let pts: Vec<Pos2> = sample_conic_arc(0.0, radius, conic, -h, h, 40)
-                .into_iter()
-                .map(to_scr)
-                .collect();
-            let mirror_col = if selected {
-                Color32::from_rgb(250, 204, 21)
+            let hole = hole_half_height.clamp(0.0, h);
+            let arcs = if hole > 0.05 {
+                vec![(-h, -hole), (hole, h)]
             } else {
-                Color32::from_rgba_unmultiplied(215, 232, 250, (240.0 * dim_alpha) as u8)
+                vec![(-h, h)]
             };
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(3.0_f32, mirror_col)));
 
-            // Substrate hatching ticks behind mirror (+x side)
+            let mirror_col = if selected {
+                ACCENT_AMBER
+            } else {
+                Color32::from_rgba_unmultiplied(218, 235, 252, (242.0 * dim_alpha) as u8)
+            };
             let tick_mm = (6.0 / view.px_per_mm).clamp(1.5, 8.0);
-            for i in (0..pts.len()).step_by(5) {
-                let y = -h + 2.0 * h * (i as f64 / (pts.len() - 1) as f64);
-                let z = conic_sag(y, radius, conic).unwrap_or(0.0);
-                let a = to_scr(Vec2::new(z, y));
-                let b = to_scr(Vec2::new(z + tick_mm, y - tick_mm * 0.5));
-                painter.line_segment(
-                    [a, b],
-                    Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(125, 145, 170, (170.0 * dim_alpha) as u8)),
-                );
+
+            for (y0, y1) in arcs {
+                let pts: Vec<Pos2> = sample_conic_arc(0.0, radius, conic, y0, y1, 36)
+                    .into_iter()
+                    .map(to_scr)
+                    .collect();
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(3.0_f32, mirror_col)));
+
+                for i in (0..pts.len()).step_by(6) {
+                    let y = y0 + (y1 - y0) * (i as f64 / (pts.len() - 1).max(1) as f64);
+                    let z = conic_sag(y, radius, conic).unwrap_or(0.0);
+                    let a = to_scr(Vec2::new(z, y));
+                    let b = to_scr(Vec2::new(z + tick_mm, y - tick_mm * 0.5));
+                    painter.line_segment(
+                        [a, b],
+                        Stroke::new(
+                            1.1_f32,
+                            Color32::from_rgba_unmultiplied(
+                                125,
+                                145,
+                                175,
+                                (165.0 * dim_alpha) as u8,
+                            ),
+                        ),
+                    );
+                }
             }
         }
 
@@ -560,12 +797,24 @@ fn draw_element(
             thickness,
             half_height,
             material,
+            a4_front,
+            a6_front,
+            a4_back,
+            a6_back,
             ..
         } => {
             let tc = thickness.max(0.2);
-            let h = effective_lens_half_height(half_height, r1, k1, r2, k2, tc);
-            let mut poly = sample_conic_arc(-0.5 * tc, r1, k1, -h, h, 36);
-            let mut back = sample_conic_arc(0.5 * tc, r2, k2, h, -h, 36);
+            let asph1 = Asphere {
+                a4: a4_front,
+                a6: a6_front,
+            };
+            let asph2 = Asphere {
+                a4: a4_back,
+                a6: a6_back,
+            };
+            let h = effective_lens_half_height_asph(half_height, r1, k1, asph1, r2, k2, asph2, tc);
+            let mut poly = sample_surface_arc(-0.5 * tc, r1, k1, asph1, -h, h, 36);
+            let mut back = sample_surface_arc(0.5 * tc, r2, k2, asph2, h, -h, 36);
             poly.append(&mut back);
             let scr_poly: Vec<Pos2> = poly.into_iter().map(to_scr).collect();
             let [tr, tg, tb, ta] = material.display_tint();
@@ -574,7 +823,7 @@ fn draw_element(
                 painter,
                 &scr_poly,
                 fill,
-                Stroke::new(if selected { 2.0 } else { 1.4_f32 }, sel_stroke),
+                Stroke::new(if selected { 2.1_f32 } else { 1.45_f32 }, sel_stroke),
             );
         }
 
@@ -597,7 +846,6 @@ fn draw_element(
             let x2 = x1 + t1;
             let x3 = x2 + t2;
 
-            // Crown element
             let mut p1 = sample_conic_arc(x1, r1, 0.0, -h, h, 30);
             p1.extend(sample_conic_arc(x2, r2, 0.0, h, -h, 30));
             let s1: Vec<Pos2> = p1.into_iter().map(to_scr).collect();
@@ -606,10 +854,9 @@ fn draw_element(
                 painter,
                 &s1,
                 Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * dim_alpha) as u8),
-                Stroke::new(if selected { 2.0 } else { 1.3_f32 }, sel_stroke),
+                Stroke::new(if selected { 2.0_f32 } else { 1.35_f32 }, sel_stroke),
             );
 
-            // Flint element
             let mut p2 = sample_conic_arc(x2, r2, 0.0, -h, h, 30);
             p2.extend(sample_conic_arc(x3, r3, 0.0, h, -h, 30));
             let s2: Vec<Pos2> = p2.into_iter().map(to_scr).collect();
@@ -618,7 +865,7 @@ fn draw_element(
                 painter,
                 &s2,
                 Color32::from_rgba_unmultiplied(r2c, g2c, b2c, (a2c as f32 * dim_alpha) as u8),
-                Stroke::new(if selected { 2.0 } else { 1.3_f32 }, sel_stroke),
+                Stroke::new(if selected { 2.0_f32 } else { 1.35_f32 }, sel_stroke),
             );
         }
 
@@ -634,7 +881,7 @@ fn draw_element(
             painter.add(egui::Shape::convex_polygon(
                 scr,
                 Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * dim_alpha) as u8),
-                Stroke::new(if selected { 2.0 } else { 1.5_f32 }, sel_stroke),
+                Stroke::new(if selected { 2.1_f32 } else { 1.5_f32 }, sel_stroke),
             ));
         }
 
@@ -643,11 +890,14 @@ fn draw_element(
             let p0 = to_scr(Vec2::new(0.0, -h));
             let p1 = to_scr(Vec2::new(0.0, h));
             let col = if selected {
-                Color32::from_rgb(250, 204, 21)
+                ACCENT_AMBER
             } else {
-                Color32::from_rgba_unmultiplied(120, 230, 235, (215.0 * dim_alpha) as u8)
+                Color32::from_rgba_unmultiplied(56, 189, 248, (225.0 * dim_alpha) as u8)
             };
-            painter.line_segment([p0, p1], Stroke::new(4.0_f32, Color32::from_rgba_unmultiplied(100, 210, 230, 55)));
+            painter.line_segment(
+                [p0, p1],
+                Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 52)),
+            );
             draw_dashed_line(painter, p0, p1, Stroke::new(1.8_f32, col), 6.0, 4.0);
         }
 
@@ -658,16 +908,21 @@ fn draw_element(
             let inner = opening_half_height.max(0.0);
             let outer = outer_half_height.max(inner + 0.5);
             let col = if selected {
-                Color32::from_rgb(250, 204, 21)
+                ACCENT_AMBER
             } else {
-                Color32::from_rgba_unmultiplied(185, 195, 210, (235.0 * dim_alpha) as u8)
+                Color32::from_rgba_unmultiplied(188, 200, 218, (235.0 * dim_alpha) as u8)
             };
-            let t0 = to_scr(Vec2::new(0.0, inner));
-            let t1 = to_scr(Vec2::new(0.0, outer));
-            let b0 = to_scr(Vec2::new(0.0, -inner));
-            let b1 = to_scr(Vec2::new(0.0, -outer));
-            painter.line_segment([t0, t1], Stroke::new(4.0_f32, col));
-            painter.line_segment([b0, b1], Stroke::new(4.0_f32, col));
+            painter.line_segment(
+                [to_scr(Vec2::new(0.0, inner)), to_scr(Vec2::new(0.0, outer))],
+                Stroke::new(4.2_f32, col),
+            );
+            painter.line_segment(
+                [
+                    to_scr(Vec2::new(0.0, -inner)),
+                    to_scr(Vec2::new(0.0, -outer)),
+                ],
+                Stroke::new(4.2_f32, col),
+            );
         }
 
         ElementKind::Grating { half_height, .. } => {
@@ -675,19 +930,45 @@ fn draw_element(
             let p0 = to_scr(Vec2::new(0.0, -h));
             let p1 = to_scr(Vec2::new(0.0, h));
             let col = if selected {
-                Color32::from_rgb(250, 204, 21)
+                ACCENT_AMBER
             } else {
-                Color32::from_rgba_unmultiplied(195, 155, 255, (235.0 * dim_alpha) as u8)
+                ACCENT_VIOLET.gamma_multiply(dim_alpha)
             };
             painter.line_segment([p0, p1], Stroke::new(2.2_f32, col));
-            let steps = 16;
             let tick_mm = (4.0 / view.px_per_mm).clamp(1.0, 5.0);
-            for i in 0..=steps {
-                let y = -h + 2.0 * h * (i as f64 / steps as f64);
-                let a = to_scr(Vec2::new(-tick_mm * 0.6, y));
-                let b = to_scr(Vec2::new(tick_mm * 0.6, y));
-                painter.line_segment([a, b], Stroke::new(1.1_f32, col));
+            for i in 0..=16 {
+                let y = -h + 2.0 * h * (i as f64 / 16.0);
+                painter.line_segment(
+                    [
+                        to_scr(Vec2::new(-tick_mm * 0.6, y)),
+                        to_scr(Vec2::new(tick_mm * 0.6, y)),
+                    ],
+                    Stroke::new(1.1_f32, col),
+                );
             }
+        }
+
+        ElementKind::Waveplate {
+            half_height, kind, ..
+        } => {
+            let h = half_height.max(0.5);
+            let p0 = to_scr(Vec2::new(0.0, -h));
+            let p1 = to_scr(Vec2::new(0.0, h));
+            let base_col = match kind {
+                PolarizerKind::LinearPolarizer => Color32::from_rgb(245, 158, 11),
+                PolarizerKind::QuarterWavePlate => Color32::from_rgb(236, 72, 153),
+                PolarizerKind::HalfWavePlate => Color32::from_rgb(168, 85, 247),
+            };
+            let col = if selected {
+                ACCENT_AMBER
+            } else {
+                base_col.gamma_multiply(dim_alpha)
+            };
+            painter.line_segment(
+                [p0, p1],
+                Stroke::new(5.5_f32, base_col.gamma_multiply(0.22 * dim_alpha)),
+            );
+            painter.line_segment([p0, p1], Stroke::new(2.4_f32, col));
         }
 
         ElementKind::Detector { half_height } => {
@@ -695,19 +976,18 @@ fn draw_element(
             let p0 = to_scr(Vec2::new(0.0, -h));
             let p1 = to_scr(Vec2::new(0.0, h));
             let col = if selected {
-                Color32::from_rgb(250, 204, 21)
+                ACCENT_AMBER
             } else {
-                Color32::from_rgba_unmultiplied(74, 222, 128, (235.0 * dim_alpha) as u8)
+                ACCENT_EMERALD.gamma_multiply(dim_alpha)
             };
             painter.line_segment(
                 [p0, p1],
-                Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(74, 222, 128, 45)),
+                Stroke::new(5.5_f32, Color32::from_rgba_unmultiplied(52, 211, 153, 48)),
             );
-            painter.line_segment([p0, p1], Stroke::new(2.4_f32, col));
+            painter.line_segment([p0, p1], Stroke::new(2.5_f32, col));
         }
     }
 
-    // Element name label above element
     let label_anchor = view.world_to_screen(
         rect,
         el.position + Vec2::new(0.0, element_visual_radius(el) * 0.95),
@@ -717,22 +997,15 @@ fn draw_element(
         egui::Align2::CENTER_BOTTOM,
         &el.name,
         egui::FontId::proportional(10.5),
-        if selected {
-            Color32::from_rgb(250, 220, 90)
-        } else {
-            Color32::from_rgb(155, 175, 200)
-        },
+        if selected { ACCENT_AMBER } else { TEXT_SECONDARY },
     );
 }
 
-/// Fill an arbitrary simple polygon (handles concave meniscus lenses accurately via triangle fan / scan or convex split).
-/// For symmetric optical lens contours (left arc + right arc with matching sample counts), pair strips as quads!
 fn draw_filled_polygon(painter: &egui::Painter, pts: &[Pos2], fill: Color32, stroke: Stroke) {
     let n = pts.len();
     if n < 3 {
         return;
     }
-    // Lens contour has n/2 front points going bottom->top and n/2 back points going top->bottom.
     let half = n / 2;
     let mut mesh = egui::Mesh::default();
     for &p in pts {
@@ -767,31 +1040,32 @@ fn draw_cardinal_overlays(
         let h_col = Color32::from_rgba_unmultiplied(130, 175, 255, 120);
         for (label, x_opt) in [("H1", p.h1_world_x), ("H2", p.h2_world_x)] {
             if let Some(x) = x_opt {
-                let top = view.world_to_screen(rect, Vec2::new(x, 38.0));
-                let bot = view.world_to_screen(rect, Vec2::new(x, -38.0));
-                draw_dashed_line(painter, top, bot, Stroke::new(1.0_f32, h_col), 4.0, 4.0);
-                painter.text(
-                    Pos2::new(top.x + 2.0, top.y),
-                    egui::Align2::LEFT_BOTTOM,
-                    label,
-                    font.clone(),
-                    Color32::from_rgb(130, 175, 255),
-                );
+                if x.abs() < 3000.0 {
+                    let top = view.world_to_screen(rect, Vec2::new(x, 38.0));
+                    let bot = view.world_to_screen(rect, Vec2::new(x, -38.0));
+                    draw_dashed_line(painter, top, bot, Stroke::new(1.0_f32, h_col), 4.0, 4.0);
+                    painter.text(
+                        Pos2::new(top.x + 2.0, top.y),
+                        egui::Align2::LEFT_BOTTOM,
+                        label,
+                        font.clone(),
+                        Color32::from_rgb(130, 175, 255),
+                    );
+                }
             }
         }
 
-        let f_col = Color32::from_rgb(96, 185, 255);
         for (label, x_opt) in [("F1", p.f1_world_x), ("F2", p.f2_world_x)] {
             if let Some(x) = x_opt {
-                if x.abs() < 2000.0 {
+                if x.abs() < 3000.0 {
                     let pt = view.world_to_screen(rect, Vec2::new(x, 0.0));
-                    draw_cross(painter, pt, 5.5, Stroke::new(1.4_f32, f_col));
+                    draw_cross(painter, pt, 5.5, Stroke::new(1.4_f32, ACCENT_CYAN));
                     painter.text(
                         Pos2::new(pt.x, pt.y + 8.0),
                         egui::Align2::CENTER_TOP,
                         label,
                         font.clone(),
-                        f_col,
+                        ACCENT_CYAN,
                     );
                 }
             }
@@ -800,15 +1074,14 @@ fn draw_cardinal_overlays(
 
     if let Some(f) = &analysis.focus {
         let pt = view.world_to_screen(rect, f.best_focus_pos);
-        let col = Color32::from_rgb(255, 196, 61);
-        painter.circle_stroke(pt, 6.5, Stroke::new(1.6_f32, col));
-        draw_cross(painter, pt, 4.0, Stroke::new(1.2_f32, col));
+        painter.circle_stroke(pt, 6.5, Stroke::new(1.6_f32, ACCENT_AMBER));
+        draw_cross(painter, pt, 4.0, Stroke::new(1.2_f32, ACCENT_AMBER));
         painter.text(
             Pos2::new(pt.x, pt.y - 10.0),
             egui::Align2::CENTER_BOTTOM,
             format!("Best Focus ({:.2} mm)", f.best_focus_pos.x),
             font,
-            col,
+            ACCENT_AMBER,
         );
     }
 }
@@ -827,23 +1100,23 @@ fn draw_hud_overlay(
     if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
         if rect.contains(pos) {
             let w = view.screen_to_world(rect, pos);
-            lines.push(format!("Cursor: x = {:+.2} mm, y = {:+.2} mm", w.x, w.y));
+            lines.push(format!("Cursor  x {:+.2} mm   y {:+.2} mm", w.x, w.y));
         }
     }
 
     if let Some(idx) = hover_ray {
         if let Some(seg) = trace.segments.get(idx) {
             let ang_deg = seg.dir.angle().to_degrees();
-            let ghost_tag = if seg.is_ghost { " [Fresnel Ghost]" } else { "" };
+            let ghost_tag = if seg.is_ghost { " [Ghost]" } else { "" };
             lines.push(format!(
-                "Ray{}: λ={:.2} nm | n={:.5} | θ={:+.3}° | P={:.4} mW (s:{:.3} p:{:.3}) | OPL={:.4} mm | b={}",
+                "Ray{}: λ={:.2}nm | n={:.5} | θ={:+.3}° | P={:.4}mW (DoP {:.2}, S3 {:+.2}) | OPL={:.4}mm | b={}",
                 ghost_tag,
                 seg.lambda_nm,
                 seg.n_medium,
                 ang_deg,
                 seg.total_power_mw(),
-                seg.power_s_mw,
-                seg.power_p_mw,
+                seg.stokes.dop(),
+                seg.stokes.docp(),
                 seg.opl_end_mm,
                 seg.bounce
             ));
@@ -852,28 +1125,17 @@ fn draw_hud_overlay(
 
     if !lines.is_empty() {
         let text = lines.join("\n");
-        let galley = painter.layout_no_wrap(text, font.clone(), Color32::from_rgb(215, 228, 245));
+        let galley = painter.layout_no_wrap(text, font.clone(), TEXT_PRIMARY);
         let box_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x + 10.0, rect.max.y - galley.size().y - 16.0),
-            galley.size() + EguiVec2::new(14.0, 8.0),
+            Pos2::new(rect.min.x + 10.0, rect.max.y - galley.size().y - 18.0),
+            galley.size() + EguiVec2::new(16.0, 10.0),
         );
-        painter.rect_filled(
-            box_rect,
-            4.0,
-            Color32::from_rgba_unmultiplied(15, 20, 28, 225),
-        );
-        painter.rect_stroke(
-            box_rect,
-            4.0,
-            Stroke::new(1.0_f32, Color32::from_rgb(48, 60, 76)),
-            egui::StrokeKind::Inside,
-        );
-        painter.galley(box_rect.min + EguiVec2::new(7.0, 4.0), galley, Color32::WHITE);
+        draw_glass_panel(painter, box_rect, BORDER_GLASS, 7);
+        painter.galley(box_rect.min + EguiVec2::new(8.0, 5.0), galley, Color32::WHITE);
     }
 
     // Bottom-right dynamic metric scale bar
-    let target_px = 90.0;
-    let raw_mm = target_px / view.px_per_mm;
+    let raw_mm = 90.0 / view.px_per_mm;
     let pow10 = 10.0_f64.powf(raw_mm.log10().floor());
     let mult = raw_mm / pow10;
     let bar_mm = if mult < 1.5 {
@@ -889,15 +1151,17 @@ fn draw_hud_overlay(
     let y_bar = rect.max.y - 14.0;
     let x1 = rect.max.x - 16.0;
     let x0 = x1 - bar_px;
-    let col = Color32::from_rgb(170, 188, 210);
-    painter.line_segment([Pos2::new(x0, y_bar), Pos2::new(x1, y_bar)], Stroke::new(1.8_f32, col));
+    painter.line_segment(
+        [Pos2::new(x0, y_bar), Pos2::new(x1, y_bar)],
+        Stroke::new(1.8_f32, TEXT_SECONDARY),
+    );
     painter.line_segment(
         [Pos2::new(x0, y_bar - 4.0), Pos2::new(x0, y_bar + 4.0)],
-        Stroke::new(1.5_f32, col),
+        Stroke::new(1.5_f32, TEXT_SECONDARY),
     );
     painter.line_segment(
         [Pos2::new(x1, y_bar - 4.0), Pos2::new(x1, y_bar + 4.0)],
-        Stroke::new(1.5_f32, col),
+        Stroke::new(1.5_f32, TEXT_SECONDARY),
     );
     let bar_label = if bar_mm >= 1.0 {
         format!("{:.0} mm", bar_mm)
@@ -909,7 +1173,7 @@ fn draw_hud_overlay(
         egui::Align2::CENTER_BOTTOM,
         bar_label,
         font,
-        col,
+        TEXT_SECONDARY,
     );
 }
 
@@ -949,6 +1213,7 @@ fn element_visual_radius(el: &OpticalElement) -> f64 {
         | ElementKind::DoubletLens { half_height, .. }
         | ElementKind::BeamSplitter { half_height, .. }
         | ElementKind::Grating { half_height, .. }
+        | ElementKind::Waveplate { half_height, .. }
         | ElementKind::Detector { half_height } => half_height.max(8.0),
         ElementKind::Aperture {
             outer_half_height, ..
@@ -1020,6 +1285,15 @@ fn pick_item(
             ElementKind::Aperture {
                 outer_half_height, ..
             } => local.x.abs() <= max_px_tol && local.y.abs() <= outer_half_height + max_px_tol,
+            ElementKind::Mirror {
+                half_height,
+                hole_half_height,
+                ..
+            } => {
+                local.x.abs() <= max_px_tol * 1.6
+                    && local.y.abs() <= half_height + max_px_tol * 0.5
+                    && local.y.abs() >= hole_half_height * 0.85
+            }
             _ => {
                 let h = element_visual_radius(e);
                 local.x.abs() <= max_px_tol * 1.4 && local.y.abs() <= h + max_px_tol * 0.5
@@ -1067,7 +1341,7 @@ fn point_to_segment_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
-fn get_item_position(scene: &Scene, item: SelectedItem) -> Option<Vec2> {
+pub fn get_item_position(scene: &Scene, item: SelectedItem) -> Option<Vec2> {
     match item {
         SelectedItem::Source(id) => scene.sources.iter().find(|s| s.id == id).map(|s| s.position),
         SelectedItem::Element(id) => scene
@@ -1078,7 +1352,7 @@ fn get_item_position(scene: &Scene, item: SelectedItem) -> Option<Vec2> {
     }
 }
 
-fn set_item_position(scene: &mut Scene, item: SelectedItem, pos: Vec2) {
+pub fn set_item_position(scene: &mut Scene, item: SelectedItem, pos: Vec2) {
     match item {
         SelectedItem::Source(id) => {
             if let Some(s) = scene.sources.iter_mut().find(|s| s.id == id) {
@@ -1093,7 +1367,7 @@ fn set_item_position(scene: &mut Scene, item: SelectedItem, pos: Vec2) {
     }
 }
 
-fn set_item_angle(scene: &mut Scene, item: SelectedItem, angle_deg: f64) {
+pub fn set_item_angle(scene: &mut Scene, item: SelectedItem, angle_deg: f64) {
     match item {
         SelectedItem::Source(id) => {
             if let Some(s) = scene.sources.iter_mut().find(|s| s.id == id) {
@@ -1107,4 +1381,3 @@ fn set_item_angle(scene: &mut Scene, item: SelectedItem, angle_deg: f64) {
         }
     }
 }
-

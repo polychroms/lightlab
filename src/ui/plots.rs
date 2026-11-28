@@ -1,45 +1,50 @@
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2 as EguiVec2};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2 as EguiVec2};
 
 use crate::optics::analysis::{DetectorMetrics, FanSample};
-use crate::optics::wavelength_to_rgb;
+use crate::optics::material::{
+    brewster_angle_rad, critical_angle_rad, fresnel_reflectance, Material,
+};
+use crate::optics::{wavelength_to_rgb, LAMBDA_C, LAMBDA_D, LAMBDA_F};
+use crate::ui::theme::{
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, BG_CANVAS, BORDER_HAIRLINE,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 
 fn spec_color(lambda_nm: f64, alpha: u8) -> Color32 {
     let [r, g, b] = wavelength_to_rgb(lambda_nm);
     Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
-/// Draw Transverse Ray Aberration Fan: dy (um) vs normalized pupil coordinate [-1, 1].
-pub fn draw_ray_fan_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
-    let height = 135.0;
+fn alloc_plot_box(ui: &mut egui::Ui, height: f32, title: &str) -> (egui::Painter, Rect) {
     let (rect, _) = ui.allocate_exact_size(
         EguiVec2::new(ui.available_width().max(120.0), height),
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(13, 17, 23));
+    painter.rect_filled(rect, CornerRadius::same(7), BG_CANVAS);
     painter.rect_stroke(
         rect,
-        4.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 62)),
-        egui::StrokeKind::Inside,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        StrokeKind::Inside,
     );
-
-    let pad_l = 44.0;
-    let pad_r = 10.0;
-    let pad_t = 18.0;
-    let pad_b = 18.0;
-    let plot = Rect::from_min_max(
-        Pos2::new(rect.min.x + pad_l, rect.min.y + pad_t),
-        Pos2::new(rect.max.x - pad_r, rect.max.y - pad_b),
-    );
-
     painter.text(
-        Pos2::new(rect.min.x + 6.0, rect.min.y + 3.0),
+        Pos2::new(rect.min.x + 8.0, rect.min.y + 4.0),
         egui::Align2::LEFT_TOP,
-        "Transverse Ray Fan: Δy (μm) vs Pupil p",
+        title,
         egui::FontId::proportional(11.0),
-        Color32::from_rgb(185, 200, 220),
+        TEXT_PRIMARY,
     );
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.min.x + 46.0, rect.min.y + 21.0),
+        Pos2::new(rect.max.x - 10.0, rect.max.y - 19.0),
+    );
+    (painter, plot)
+}
+
+/// Draw Transverse Ray Aberration Fan: dy (um) vs normalized pupil coordinate [-1, 1].
+pub fn draw_ray_fan_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
+    let (painter, plot) = alloc_plot_box(ui, 142.0, "Transverse Ray Fan — Δy (μm) vs Pupil p");
 
     if samples.len() < 2 {
         painter.text(
@@ -47,7 +52,7 @@ pub fn draw_ray_fan_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
             egui::Align2::CENTER_CENTER,
             "Need focusing multi-ray beam",
             egui::FontId::proportional(11.0),
-            Color32::from_rgb(120, 130, 145),
+            TEXT_MUTED,
         );
         return;
     }
@@ -61,9 +66,7 @@ pub fn draw_ray_fan_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
 
     draw_centered_axes(&painter, plot, max_abs, "μm");
 
-    // Group by wavelength
-    let wavelengths = distinct_wavelengths(samples);
-    for lam in wavelengths {
+    for lam in distinct_wavelengths(samples) {
         let mut pts: Vec<Pos2> = samples
             .iter()
             .filter(|s| (s.lambda_nm - lam).abs() < 0.5)
@@ -74,9 +77,9 @@ pub fn draw_ray_fan_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
             })
             .collect();
         pts.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let col = spec_color(lam, 235);
+        let col = spec_color(lam, 240);
         if pts.len() >= 2 {
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.6_f32, col)));
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.7_f32, col)));
         }
         for p in pts {
             painter.circle_filled(p, 2.2, col);
@@ -84,34 +87,12 @@ pub fn draw_ray_fan_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
     }
 }
 
-/// Draw Wavefront Error (OPD in waves) vs normalized pupil coordinate [-1, 1],
-/// with Rayleigh +-0.25 wave diffraction limit guide lines.
+/// Draw Wavefront Error (OPD in waves) vs normalized pupil coordinate [-1, 1].
 pub fn draw_opd_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
-    let height = 135.0;
-    let (rect, _) = ui.allocate_exact_size(
-        EguiVec2::new(ui.available_width().max(120.0), height),
-        egui::Sense::hover(),
-    );
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(13, 17, 23));
-    painter.rect_stroke(
-        rect,
-        4.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 62)),
-        egui::StrokeKind::Inside,
-    );
-
-    let plot = Rect::from_min_max(
-        Pos2::new(rect.min.x + 44.0, rect.min.y + 18.0),
-        Pos2::new(rect.max.x - 10.0, rect.max.y - 18.0),
-    );
-
-    painter.text(
-        Pos2::new(rect.min.x + 6.0, rect.min.y + 3.0),
-        egui::Align2::LEFT_TOP,
-        "Wavefront OPD (waves λ) vs Pupil p",
-        egui::FontId::proportional(11.0),
-        Color32::from_rgb(185, 200, 220),
+    let (painter, plot) = alloc_plot_box(
+        ui,
+        142.0,
+        "Wavefront OPD (waves λ) vs Pupil p  [±0.25λ Rayleigh]",
     );
 
     if samples.len() < 3 {
@@ -120,7 +101,7 @@ pub fn draw_opd_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
             egui::Align2::CENTER_CENTER,
             "Need ≥ 3 focusing rays",
             egui::FontId::proportional(11.0),
-            Color32::from_rgb(120, 130, 145),
+            TEXT_MUTED,
         );
         return;
     }
@@ -134,19 +115,20 @@ pub fn draw_opd_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
 
     draw_centered_axes(&painter, plot, max_abs, "λ");
 
-    // +-0.25 wave Rayleigh quarter-wave criterion lines
     if max_abs >= 0.25 {
         for sign in [-1.0_f64, 1.0_f64] {
             let y = plot.center().y - (sign * 0.25 / max_abs) as f32 * (plot.height() * 0.5);
             painter.line_segment(
                 [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(80, 210, 140, 90)),
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(52, 211, 153, 100),
+                ),
             );
         }
     }
 
-    let wavelengths = distinct_wavelengths(samples);
-    for lam in wavelengths {
+    for lam in distinct_wavelengths(samples) {
         let mut pts: Vec<Pos2> = samples
             .iter()
             .filter(|s| (s.lambda_nm - lam).abs() < 0.5)
@@ -157,9 +139,9 @@ pub fn draw_opd_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
             })
             .collect();
         pts.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let col = spec_color(lam, 235);
+        let col = spec_color(lam, 240);
         if pts.len() >= 2 {
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.6_f32, col)));
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.7_f32, col)));
         }
         for p in pts {
             painter.circle_filled(p, 2.0, col);
@@ -167,34 +149,10 @@ pub fn draw_opd_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
     }
 }
 
-/// Draw Detector Irradiance Histogram across the sensor.
+/// Draw Detector Irradiance Histogram (bars = incoherent power, amber curve = coherent interferogram).
 pub fn draw_detector_irradiance(ui: &mut egui::Ui, det: &DetectorMetrics) {
-    let height = 125.0;
-    let (rect, _) = ui.allocate_exact_size(
-        EguiVec2::new(ui.available_width().max(120.0), height),
-        egui::Sense::hover(),
-    );
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(13, 17, 23));
-    painter.rect_stroke(
-        rect,
-        4.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 62)),
-        egui::StrokeKind::Inside,
-    );
-
-    let plot = Rect::from_min_max(
-        Pos2::new(rect.min.x + 40.0, rect.min.y + 18.0),
-        Pos2::new(rect.max.x - 10.0, rect.max.y - 18.0),
-    );
-
-    painter.text(
-        Pos2::new(rect.min.x + 6.0, rect.min.y + 3.0),
-        egui::Align2::LEFT_TOP,
-        format!("Detector Profile: {} (mW vs y)", det.detector_name),
-        egui::FontId::proportional(11.0),
-        Color32::from_rgb(185, 200, 220),
-    );
+    let title = format!("Detector Profile: {} (bars: Incoh, line: Coherent)", det.detector_name);
+    let (painter, plot) = alloc_plot_box(ui, 138.0, &title);
 
     if det.irradiance_bins.is_empty() || det.hit_count == 0 {
         painter.text(
@@ -202,7 +160,7 @@ pub fn draw_detector_irradiance(ui: &mut egui::Ui, det: &DetectorMetrics) {
             egui::Align2::CENTER_CENTER,
             "No rays hitting detector",
             egui::FontId::proportional(11.0),
-            Color32::from_rgb(120, 130, 145),
+            TEXT_MUTED,
         );
         return;
     }
@@ -210,76 +168,277 @@ pub fn draw_detector_irradiance(ui: &mut egui::Ui, det: &DetectorMetrics) {
     let max_p = det
         .irradiance_bins
         .iter()
-        .map(|b| b.1)
+        .map(|b| b.1.max(b.2))
         .fold(0.0_f64, f64::max)
         .max(1e-9);
 
     let n = det.irradiance_bins.len() as f32;
     let bar_w = (plot.width() / n).max(1.5);
-    for (i, &(_y, p, lam)) in det.irradiance_bins.iter().enumerate() {
-        if p <= 0.0 {
-            continue;
-        }
-        let h = ((p / max_p) as f32) * plot.height();
+    let mut coh_pts: Vec<Pos2> = Vec::with_capacity(det.irradiance_bins.len());
+
+    for (i, &(_y, p_inc, p_coh, lam)) in det.irradiance_bins.iter().enumerate() {
         let x0 = plot.min.x + (i as f32) * bar_w;
-        let bar = Rect::from_min_max(
-            Pos2::new(x0, plot.max.y - h),
-            Pos2::new((x0 + bar_w - 0.5).max(x0 + 1.0), plot.max.y),
-        );
-        painter.rect_filled(bar, 1.0, spec_color(lam, 220));
+        if p_inc > 0.0 {
+            let h = ((p_inc / max_p) as f32) * plot.height();
+            let bar = Rect::from_min_max(
+                Pos2::new(x0, plot.max.y - h),
+                Pos2::new((x0 + bar_w - 0.5).max(x0 + 1.0), plot.max.y),
+            );
+            painter.rect_filled(bar, 1.0, spec_color(lam, 195));
+        }
+        let yc = plot.max.y - ((p_coh / max_p) as f32) * plot.height();
+        coh_pts.push(Pos2::new(x0 + 0.5 * bar_w, yc.clamp(plot.min.y, plot.max.y)));
     }
 
-    // Baseline and axis labels
+    if (det.coherent_power_mw - det.total_power_mw).abs() > 1e-5 && coh_pts.len() >= 2 {
+        painter.add(egui::Shape::line(coh_pts, Stroke::new(1.5_f32, ACCENT_AMBER)));
+    }
+
     painter.line_segment(
         [
             Pos2::new(plot.min.x, plot.max.y),
             Pos2::new(plot.max.x, plot.max.y),
         ],
-        Stroke::new(1.0_f32, Color32::from_rgb(70, 82, 98)),
+        Stroke::new(1.0_f32, BORDER_HAIRLINE),
     );
     let y_first = det.irradiance_bins.first().map(|b| b.0).unwrap_or(0.0);
     let y_last = det.irradiance_bins.last().map(|b| b.0).unwrap_or(0.0);
+    let font = egui::FontId::monospace(9.5);
     painter.text(
         Pos2::new(plot.min.x, plot.max.y + 2.0),
         egui::Align2::LEFT_TOP,
         format!("{:.2} mm", y_first),
-        egui::FontId::monospace(9.5),
-        Color32::from_rgb(140, 152, 168),
+        font.clone(),
+        TEXT_SECONDARY,
     );
     painter.text(
         Pos2::new(plot.max.x, plot.max.y + 2.0),
         egui::Align2::RIGHT_TOP,
         format!("{:.2} mm", y_last),
-        egui::FontId::monospace(9.5),
-        Color32::from_rgb(140, 152, 168),
+        font.clone(),
+        TEXT_SECONDARY,
     );
     painter.text(
         Pos2::new(plot.min.x - 4.0, plot.min.y),
         egui::Align2::RIGHT_TOP,
-        format!("{:.2}", max_p),
-        egui::FontId::monospace(9.5),
-        Color32::from_rgb(140, 152, 168),
+        format!("{:.2}mW", max_p),
+        font,
+        TEXT_SECONDARY,
+    );
+}
+
+/// Interactive Sellmeier Dispersion Curve n(lambda) across 380..780 nm with Fraunhofer F, d, C markers.
+pub fn draw_dispersion_plot(ui: &mut egui::Ui, mat: Material, active_lambda_nm: f64) {
+    let title = format!("Sellmeier Dispersion — {} n(λ)", mat.name());
+    let (painter, plot) = alloc_plot_box(ui, 148.0, &title);
+
+    let pts_raw = mat.sample_dispersion(380.0, 780.0, 80);
+    let mut n_min = pts_raw.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let mut n_max = pts_raw
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if (n_max - n_min).abs() < 1e-6 {
+        n_min -= 0.01;
+        n_max += 0.01;
+    } else {
+        let pad = (n_max - n_min) * 0.12;
+        n_min -= pad;
+        n_max += pad;
+    }
+
+    let map_pt = |lam: f64, n: f64| -> Pos2 {
+        let fx = ((lam - 380.0) / 400.0).clamp(0.0, 1.0) as f32;
+        let fy = ((n - n_min) / (n_max - n_min)).clamp(0.0, 1.0) as f32;
+        Pos2::new(plot.min.x + fx * plot.width(), plot.max.y - fy * plot.height())
+    };
+
+    // Baseline grid
+    painter.line_segment(
+        [
+            Pos2::new(plot.min.x, plot.max.y),
+            Pos2::new(plot.max.x, plot.max.y),
+        ],
+        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+    );
+
+    // Fraunhofer F, d, C reference lines
+    let font = egui::FontId::monospace(9.5);
+    for (lbl, w) in [("F", LAMBDA_F), ("d", LAMBDA_D), ("C", LAMBDA_C)] {
+        let p = map_pt(w, mat.refractive_index(w));
+        painter.line_segment(
+            [Pos2::new(p.x, plot.min.y), Pos2::new(p.x, plot.max.y)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 145, 180, 45)),
+        );
+        painter.circle_filled(p, 2.8, spec_color(w, 240));
+        painter.text(
+            Pos2::new(p.x + 2.0, plot.min.y + 1.0),
+            egui::Align2::LEFT_TOP,
+            lbl,
+            font.clone(),
+            TEXT_MUTED,
+        );
+    }
+
+    // Spectral curve segments
+    for w in pts_raw.windows(2) {
+        let p0 = map_pt(w[0].0, w[0].1);
+        let p1 = map_pt(w[1].0, w[1].1);
+        painter.line_segment([p0, p1], Stroke::new(2.1_f32, spec_color(w[0].0, 245)));
+    }
+
+    // Active wavelength crosshair
+    if (380.0..=780.0).contains(&active_lambda_nm) {
+        let pa = map_pt(active_lambda_nm, mat.refractive_index(active_lambda_nm));
+        painter.circle_stroke(pa, 4.8, Stroke::new(1.5_f32, ACCENT_AMBER));
+    }
+
+    painter.text(
+        Pos2::new(plot.min.x - 4.0, plot.min.y),
+        egui::Align2::RIGHT_TOP,
+        format!("{:.4}", n_max),
+        font.clone(),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(plot.min.x - 4.0, plot.max.y),
+        egui::Align2::RIGHT_BOTTOM,
+        format!("{:.4}", n_min),
+        font.clone(),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(plot.min.x, plot.max.y + 2.0),
+        egui::Align2::LEFT_TOP,
+        "380 nm",
+        font.clone(),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(plot.max.x, plot.max.y + 2.0),
+        egui::Align2::RIGHT_TOP,
+        "780 nm",
+        font,
+        TEXT_SECONDARY,
+    );
+}
+
+/// Fresnel Reflectance Curve Rs(theta), Rp(theta) from 0..90 deg with Brewster & TIR markers.
+pub fn draw_fresnel_plot(ui: &mut egui::Ui, n1: f64, n2: f64, label: &str) {
+    let title = format!("Fresnel Reflectance — {label} (Cyan: Rs, Amber: Rp)");
+    let (painter, plot) = alloc_plot_box(ui, 148.0, &title);
+
+    let steps = 90usize;
+    let mut rs_pts = Vec::with_capacity(steps + 1);
+    let mut rp_pts = Vec::with_capacity(steps + 1);
+
+    for i in 0..=steps {
+        let deg = (i as f64 / steps as f64) * 89.95;
+        let (rs, rp, _) = fresnel_reflectance(n1, n2, deg.to_radians().cos());
+        let x = plot.min.x + (deg / 90.0) as f32 * plot.width();
+        rs_pts.push(Pos2::new(x, plot.max.y - (rs as f32) * plot.height()));
+        rp_pts.push(Pos2::new(x, plot.max.y - (rp as f32) * plot.height()));
+    }
+
+    painter.line_segment(
+        [
+            Pos2::new(plot.min.x, plot.max.y),
+            Pos2::new(plot.max.x, plot.max.y),
+        ],
+        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+    );
+
+    let font = egui::FontId::monospace(9.5);
+    // Brewster marker
+    let brew_deg = brewster_angle_rad(n1, n2).to_degrees();
+    if (0.5..89.5).contains(&brew_deg) {
+        let bx = plot.min.x + (brew_deg / 90.0) as f32 * plot.width();
+        painter.line_segment(
+            [Pos2::new(bx, plot.min.y), Pos2::new(bx, plot.max.y)],
+            Stroke::new(1.0_f32, ACCENT_EMERALD.gamma_multiply(0.55)),
+        );
+        painter.text(
+            Pos2::new(bx + 2.0, plot.max.y - 12.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("θB {:.1}°", brew_deg),
+            font.clone(),
+            ACCENT_EMERALD,
+        );
+    }
+
+    // Critical angle marker (if internal reflection n1 > n2)
+    if let Some(crit) = critical_angle_rad(n1, n2) {
+        let cdeg = crit.to_degrees();
+        let cx = plot.min.x + (cdeg / 90.0) as f32 * plot.width();
+        painter.line_segment(
+            [Pos2::new(cx, plot.min.y), Pos2::new(cx, plot.max.y)],
+            Stroke::new(1.0_f32, ACCENT_VIOLET.gamma_multiply(0.7)),
+        );
+        painter.text(
+            Pos2::new(cx + 2.0, plot.min.y + 2.0),
+            egui::Align2::LEFT_TOP,
+            format!("θc {:.1}°", cdeg),
+            font.clone(),
+            ACCENT_VIOLET,
+        );
+    }
+
+    painter.add(egui::Shape::line(rs_pts, Stroke::new(1.8_f32, ACCENT_CYAN)));
+    painter.add(egui::Shape::line(rp_pts, Stroke::new(1.8_f32, ACCENT_AMBER)));
+
+    painter.text(
+        Pos2::new(plot.min.x - 4.0, plot.min.y),
+        egui::Align2::RIGHT_TOP,
+        "100%",
+        font.clone(),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(plot.min.x - 4.0, plot.max.y),
+        egui::Align2::RIGHT_BOTTOM,
+        "0%",
+        font.clone(),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(plot.min.x, plot.max.y + 2.0),
+        egui::Align2::LEFT_TOP,
+        "0°",
+        font.clone(),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(plot.center().x, plot.max.y + 2.0),
+        egui::Align2::CENTER_TOP,
+        "45°",
+        font.clone(),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(plot.max.x, plot.max.y + 2.0),
+        egui::Align2::RIGHT_TOP,
+        "90°",
+        font,
+        TEXT_SECONDARY,
     );
 }
 
 fn draw_centered_axes(painter: &egui::Painter, plot: Rect, max_abs: f64, unit: &str) {
-    let grid_col = Color32::from_rgb(44, 52, 66);
     painter.line_segment(
         [
             Pos2::new(plot.min.x, plot.center().y),
             Pos2::new(plot.max.x, plot.center().y),
         ],
-        Stroke::new(1.0_f32, grid_col),
+        Stroke::new(1.0_f32, BORDER_HAIRLINE),
     );
     painter.line_segment(
         [
             Pos2::new(plot.center().x, plot.min.y),
             Pos2::new(plot.center().x, plot.max.y),
         ],
-        Stroke::new(1.0_f32, grid_col),
+        Stroke::new(1.0_f32, BORDER_HAIRLINE),
     );
 
-    let label_col = Color32::from_rgb(140, 152, 168);
     let font = egui::FontId::monospace(9.5);
     let fmt = |v: f64| -> String {
         if v.abs() >= 100.0 {
@@ -295,42 +454,42 @@ fn draw_centered_axes(painter: &egui::Painter, plot: Rect, max_abs: f64, unit: &
         egui::Align2::RIGHT_TOP,
         fmt(max_abs),
         font.clone(),
-        label_col,
+        TEXT_SECONDARY,
     );
     painter.text(
         Pos2::new(plot.min.x - 4.0, plot.center().y),
         egui::Align2::RIGHT_CENTER,
-        format!("0{}", unit),
+        format!("0{unit}"),
         font.clone(),
-        label_col,
+        TEXT_SECONDARY,
     );
     painter.text(
         Pos2::new(plot.min.x - 4.0, plot.max.y),
         egui::Align2::RIGHT_BOTTOM,
         fmt(-max_abs),
         font.clone(),
-        label_col,
+        TEXT_SECONDARY,
     );
     painter.text(
         Pos2::new(plot.min.x, plot.max.y + 2.0),
         egui::Align2::LEFT_TOP,
         "-1",
         font.clone(),
-        label_col,
+        TEXT_SECONDARY,
     );
     painter.text(
         Pos2::new(plot.center().x, plot.max.y + 2.0),
         egui::Align2::CENTER_TOP,
         "0",
         font.clone(),
-        label_col,
+        TEXT_SECONDARY,
     );
     painter.text(
         Pos2::new(plot.max.x, plot.max.y + 2.0),
         egui::Align2::RIGHT_TOP,
         "+1",
         font,
-        label_col,
+        TEXT_SECONDARY,
     );
 }
 

@@ -1,6 +1,7 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 use eframe::egui;
+use lightlab::cli::{execute_cli, parse_args, CliOutcome};
 use lightlab::ui::LightLabApp;
 
 fn load_app_icon() -> Option<egui::IconData> {
@@ -8,11 +9,33 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cfg = match parse_args(&raw_args) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let initial = match execute_cli(cfg) {
+        Ok(CliOutcome::ExitSuccess) => return Ok(()),
+        Ok(CliOutcome::LaunchGui {
+            scene,
+            preset_id,
+            status_note,
+        }) => Some((scene, preset_id, status_note)),
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("LightLab — Precision Scientific Optics Simulator")
+        .with_title("LightLab — Precision Scientific Optics Studio")
         .with_app_id("lightlab")
-        .with_inner_size([1380.0, 840.0])
-        .with_min_inner_size([960.0, 620.0]);
+        .with_inner_size([1440.0, 880.0])
+        .with_min_inner_size([1020.0, 640.0]);
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
@@ -27,6 +50,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "LightLab",
         options,
-        Box::new(|cc| Ok(Box::new(LightLabApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(LightLabApp::new(cc, initial)))),
     )
 }

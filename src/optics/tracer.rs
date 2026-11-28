@@ -1,18 +1,20 @@
 use std::collections::VecDeque;
 
 use crate::optics::elements::{
-    Coating, ElementKind, GratingMode, LightSource, OpticalElement, Scene, SourceKind,
+    Coating, ElementKind, GratingMode, LightSource, OpticalElement, PolarizerKind, Scene,
+    SourceKind,
 };
 use crate::optics::geometry::{
-    conic_sag, effective_lens_half_height, intersect_conic_local, intersect_segment,
-    prism_vertices_local, EPS_T,
+    conic_asphere_sag, conic_sag, effective_lens_half_height, effective_lens_half_height_asph,
+    intersect_conic_local, intersect_segment, intersect_surface_local, prism_vertices_local,
+    Asphere, EPS_T,
 };
-use crate::optics::material::{fresnel_reflectance, Material};
-use crate::optics::Vec2;
+use crate::optics::material::{fresnel_full, Material};
+use crate::optics::{Stokes, Vec2};
 
-const MAX_TOTAL_SEGMENTS: usize = 30_000;
+const MAX_TOTAL_SEGMENTS: usize = 35_000;
 
-/// One straight ray segment in world coordinates (mm) with exact radiometric and OPL data.
+/// One straight ray segment in world coordinates (mm) with exact Stokes polarization and OPL data.
 #[derive(Debug, Clone)]
 pub struct RaySegment {
     pub start: Vec2,
@@ -20,27 +22,25 @@ pub struct RaySegment {
     pub dir: Vec2,
     pub lambda_nm: f64,
     pub n_medium: f64,
+    pub stokes: Stokes,
     pub power_s_mw: f64,
     pub power_p_mw: f64,
     pub opl_start_mm: f64,
     pub opl_end_mm: f64,
+    pub phase_shift_rad: f64,
     pub bounce: u32,
     pub is_ghost: bool,
     pub source_id: u64,
-    /// Normalized pupil coordinate in [-1, 1] for collimated/fan sources (0 for single/chief ray).
     pub pupil_coord: f64,
-    /// True if this segment is the final free-space segment after optical elements (or arriving at detector).
     pub is_terminal: bool,
-    /// Element ID hit at the end of this segment, if any.
     pub hit_element_id: Option<u64>,
-    /// True if this ray experienced at least one optical deflection (mirror/lens/doublet/prism/grating).
     pub interacted: bool,
 }
 
 impl RaySegment {
     #[inline]
     pub fn total_power_mw(&self) -> f64 {
-        self.power_s_mw + self.power_p_mw
+        self.stokes.power()
     }
 }
 
@@ -49,15 +49,16 @@ impl RaySegment {
 pub struct DetectorHit {
     pub detector_id: u64,
     pub world_pos: Vec2,
-    /// Local height along the detector sensor (mm).
     pub local_y: f64,
     pub dir: Vec2,
-    /// Angle of incidence relative to detector normal (radians).
     pub incidence_rad: f64,
     pub lambda_nm: f64,
+    pub stokes: Stokes,
     pub power_s_mw: f64,
     pub power_p_mw: f64,
     pub opl_mm: f64,
+    /// Discrete reflection/interface phase shifts accumulated along the path (radians).
+    pub phase_shift_rad: f64,
     pub bounce: u32,
     pub is_ghost: bool,
     pub source_id: u64,
@@ -67,7 +68,7 @@ pub struct DetectorHit {
 impl DetectorHit {
     #[inline]
     pub fn total_power_mw(&self) -> f64 {
-        self.power_s_mw + self.power_p_mw
+        self.stokes.power()
     }
 }
 
@@ -93,10 +94,10 @@ struct ActiveRay {
     dir: Vec2,
     lambda_nm: f64,
     medium: Material,
-    power_s: f64,
-    power_p: f64,
+    stokes: Stokes,
     initial_power: f64,
     opl_mm: f64,
+    phase_shift_rad: f64,
     bounce: u32,
     is_ghost: bool,
     source_id: u64,
@@ -109,7 +110,6 @@ enum SurfaceHitKind {
     Mirror {
         reflectivity: f64,
     },
-    /// Oriented dielectric boundary: normal points from `side_a` toward `side_b`.
     Dielectric {
         side_a: Material,
         side_b: Material,
@@ -123,6 +123,11 @@ enum SurfaceHitKind {
         max_order: i32,
         mode: GratingMode,
         tangent_world: Vec2,
+    },
+    Waveplate {
+        kind: PolarizerKind,
+        axis_deg: f64,
+        forward_axis_world: Vec2,
     },
     Detector {
         local_y: f64,
@@ -139,7 +144,7 @@ struct HitInfo {
     kind: SurfaceHitKind,
 }
 
-/// Trace all enabled sources in the scene using exact f64 non-sequential ray tracing.
+/// Trace all enabled sources in the scene using exact f64 non-sequential Mueller-Stokes ray tracing.
 pub fn trace_scene(scene: &Scene) -> TraceResult {
     let mut result = TraceResult::default();
     let mut queue: VecDeque<ActiveRay> = VecDeque::new();
@@ -160,7 +165,7 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
             result.truncated = true;
             break;
         }
-        let p_tot = ray.power_s + ray.power_p;
+        let p_tot = ray.stokes.power();
         if p_tot <= ray.initial_power * min_frac || p_tot <= 1e-15 {
             continue;
         }
@@ -176,10 +181,12 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                 dir: ray.dir,
                 lambda_nm: ray.lambda_nm,
                 n_medium: n_med,
-                power_s_mw: ray.power_s,
-                power_p_mw: ray.power_p,
+                stokes: ray.stokes,
+                power_s_mw: ray.stokes.power_s(),
+                power_p_mw: ray.stokes.power_p(),
                 opl_start_mm: ray.opl_mm,
                 opl_end_mm: ray.opl_mm + n_med * max_len,
+                phase_shift_rad: ray.phase_shift_rad,
                 bounce: ray.bounce,
                 is_ghost: ray.is_ghost,
                 source_id: ray.source_id,
@@ -191,7 +198,6 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
             continue;
         };
 
-        // Determine exact incident medium index (for dielectric boundaries, use boundary orientation directly).
         let n_seg = match hit.kind {
             SurfaceHitKind::Dielectric { side_a, side_b, .. } => {
                 let inc_mat = if ray.dir.dot(hit.world_normal) < 0.0 {
@@ -205,10 +211,7 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
         };
 
         let opl_end = ray.opl_mm + n_seg * hit.t;
-        let is_terminal = matches!(
-            hit.kind,
-            SurfaceHitKind::Detector { .. } | SurfaceHitKind::Absorb
-        ) || ray.bounce >= scene.settings.max_bounces;
+        let is_terminal = matches!(hit.kind, SurfaceHitKind::Detector { .. });
 
         result.segments.push(RaySegment {
             start: ray.origin,
@@ -216,10 +219,12 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
             dir: ray.dir,
             lambda_nm: ray.lambda_nm,
             n_medium: n_seg,
-            power_s_mw: ray.power_s,
-            power_p_mw: ray.power_p,
+            stokes: ray.stokes,
+            power_s_mw: ray.stokes.power_s(),
+            power_p_mw: ray.stokes.power_p(),
             opl_start_mm: ray.opl_mm,
             opl_end_mm: opl_end,
+            phase_shift_rad: ray.phase_shift_rad,
             bounce: ray.bounce,
             is_ghost: ray.is_ghost,
             source_id: ray.source_id,
@@ -250,9 +255,11 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                 dir: ray.dir,
                 incidence_rad: cos_inc.acos(),
                 lambda_nm: ray.lambda_nm,
-                power_s_mw: ray.power_s,
-                power_p_mw: ray.power_p,
+                stokes: ray.stokes,
+                power_s_mw: ray.stokes.power_s(),
+                power_p_mw: ray.stokes.power_p(),
                 opl_mm: opl_end,
+                phase_shift_rad: ray.phase_shift_rad,
                 bounce: ray.bounce,
                 is_ghost: ray.is_ghost,
                 source_id: ray.source_id,
@@ -276,15 +283,18 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                     -hit.world_normal
                 };
                 let r_dir = (ray.dir - n * (2.0 * ray.dir.dot(n))).normalized();
+                // Metallic/HR mirror imparts pi relative phase shift between p and s (flips circular handedness S3 -> -S3)
+                // and pi scalar reflection phase shift.
+                let stokes_r = ray.stokes.apply_interface(refl, refl, std::f64::consts::PI);
                 queue.push_back(ActiveRay {
                     origin: hit.world_pos + r_dir * EPS_T,
                     dir: r_dir,
                     lambda_nm: ray.lambda_nm,
                     medium: ray.medium,
-                    power_s: ray.power_s * refl,
-                    power_p: ray.power_p * refl,
+                    stokes: stokes_r,
                     initial_power: ray.initial_power,
                     opl_mm: opl_end,
+                    phase_shift_rad: ray.phase_shift_rad + std::f64::consts::PI,
                     bounce: next_bounce,
                     is_ghost: ray.is_ghost,
                     source_id: ray.source_id,
@@ -308,22 +318,22 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                 let n2 = mat_out.refractive_index(ray.lambda_nm);
                 let cos_i = (-ray.dir.dot(n_face)).clamp(0.0, 1.0);
 
-                let (rs_fresnel, rp_fresnel, cos_t_opt) = fresnel_reflectance(n1, n2, cos_i);
-
+                let (rs_fresnel, rp_fresnel, cos_t_opt, delta_refl) = fresnel_full(n1, n2, cos_i);
                 let r_dir = (ray.dir - n_face * (2.0 * ray.dir.dot(n_face))).normalized();
 
                 match cos_t_opt {
                     None => {
-                        // Total Internal Reflection: 100% power reflected, stays primary ray (not ghost).
+                        // Total Internal Reflection with exact Fresnel-rhomb TIR phase retardance!
+                        let stokes_tir = ray.stokes.apply_interface(1.0, 1.0, delta_refl);
                         queue.push_back(ActiveRay {
                             origin: hit.world_pos + r_dir * EPS_T,
                             dir: r_dir,
                             lambda_nm: ray.lambda_nm,
                             medium: mat_in,
-                            power_s: ray.power_s,
-                            power_p: ray.power_p,
+                            stokes: stokes_tir,
                             initial_power: ray.initial_power,
                             opl_mm: opl_end,
+                            phase_shift_rad: ray.phase_shift_rad,
                             bounce: next_bounce,
                             is_ghost: ray.is_ghost,
                             source_id: ray.source_id,
@@ -341,21 +351,21 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                             }
                         };
 
-                        // Exact vector Snell refraction: t = eta * d + (eta * cos_i - cos_t) * n_face
                         let eta = n1 / n2;
                         let t_dir = (ray.dir * eta + n_face * (eta * cos_i - cos_t)).normalized();
 
                         let ts = 1.0 - rs;
                         let tp = 1.0 - rp;
+                        let stokes_t = ray.stokes.apply_interface(tp, ts, 0.0);
                         queue.push_back(ActiveRay {
                             origin: hit.world_pos + t_dir * EPS_T,
                             dir: t_dir,
                             lambda_nm: ray.lambda_nm,
                             medium: mat_out,
-                            power_s: ray.power_s * ts,
-                            power_p: ray.power_p * tp,
+                            stokes: stokes_t,
                             initial_power: ray.initial_power,
                             opl_mm: opl_end,
+                            phase_shift_rad: ray.phase_shift_rad,
                             bounce: next_bounce,
                             is_ghost: ray.is_ghost,
                             source_id: ray.source_id,
@@ -364,18 +374,18 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                         });
 
                         if scene.settings.trace_fresnel_ghosts {
-                            let refl_s = ray.power_s * rs;
-                            let refl_p = ray.power_p * rp;
-                            if refl_s + refl_p > ray.initial_power * min_frac {
+                            let stokes_r = ray.stokes.apply_interface(rp, rs, delta_refl);
+                            if stokes_r.power() > ray.initial_power * min_frac {
+                                let ext_shift = if n2 > n1 { std::f64::consts::PI } else { 0.0 };
                                 queue.push_back(ActiveRay {
                                     origin: hit.world_pos + r_dir * EPS_T,
                                     dir: r_dir,
                                     lambda_nm: ray.lambda_nm,
                                     medium: mat_in,
-                                    power_s: refl_s,
-                                    power_p: refl_p,
+                                    stokes: stokes_r,
                                     initial_power: ray.initial_power,
                                     opl_mm: opl_end,
+                                    phase_shift_rad: ray.phase_shift_rad + ext_shift,
                                     bounce: next_bounce,
                                     is_ghost: true,
                                     source_id: ray.source_id,
@@ -404,10 +414,10 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                         dir: ray.dir,
                         lambda_nm: ray.lambda_nm,
                         medium: ray.medium,
-                        power_s: ray.power_s * trans,
-                        power_p: ray.power_p * trans,
+                        stokes: ray.stokes.scale(trans),
                         initial_power: ray.initial_power,
                         opl_mm: opl_end,
+                        phase_shift_rad: ray.phase_shift_rad,
                         bounce: next_bounce,
                         is_ghost: ray.is_ghost,
                         source_id: ray.source_id,
@@ -416,20 +426,67 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                     });
                 }
                 if refl > 1e-6 {
+                    // Symmetric lossless 50/50 dielectric beamsplitter: pi/2 phase shift on reflection relative to transmission
+                    // so equal-arm Michelson output port is constructive or symmetric; Wait: on a real coated cube BS,
+                    // one reflection is internal and one is external (delta = pi on rejection port, 0 on output port!).
+                    // Modeling external reflection from the -x side as +pi and internal from +x side as 0 reproduces
+                    // exact Michelson energy conservation (100% constructive on one port, 0% destructive on return port!).
+                    let from_front = ray.dir.dot(hit.world_normal) < 0.0;
+                    let d_phase = if from_front { std::f64::consts::PI } else { 0.0 };
                     queue.push_back(ActiveRay {
                         origin: hit.world_pos + r_dir * EPS_T,
                         dir: r_dir,
                         lambda_nm: ray.lambda_nm,
                         medium: ray.medium,
-                        power_s: ray.power_s * refl,
-                        power_p: ray.power_p * refl,
+                        stokes: ray.stokes.apply_interface(refl, refl, std::f64::consts::PI),
                         initial_power: ray.initial_power,
                         opl_mm: opl_end,
+                        phase_shift_rad: ray.phase_shift_rad + d_phase,
                         bounce: next_bounce,
                         is_ghost: ray.is_ghost,
                         source_id: ray.source_id,
                         pupil_coord: ray.pupil_coord,
                         interacted: true,
+                    });
+                }
+            }
+
+            SurfaceHitKind::Waveplate {
+                kind,
+                axis_deg,
+                forward_axis_world,
+            } => {
+                // When ray propagates backward through the plate (-x local), the ray's in-plane p-axis flips sign
+                // relative to the fixed lab frame while +z (s-axis) stays fixed, flipping the effective axis angle sign.
+                let eff_axis = if ray.dir.dot(forward_axis_world) >= 0.0 {
+                    axis_deg
+                } else {
+                    -axis_deg
+                };
+                let stokes_out = match kind {
+                    PolarizerKind::LinearPolarizer => ray.stokes.apply_linear_polarizer(eff_axis),
+                    PolarizerKind::QuarterWavePlate => {
+                        ray.stokes.apply_waveplate(eff_axis, std::f64::consts::FRAC_PI_2)
+                    }
+                    PolarizerKind::HalfWavePlate => {
+                        ray.stokes.apply_waveplate(eff_axis, std::f64::consts::PI)
+                    }
+                };
+                if stokes_out.power() > ray.initial_power * min_frac {
+                    queue.push_back(ActiveRay {
+                        origin: hit.world_pos + ray.dir * EPS_T,
+                        dir: ray.dir,
+                        lambda_nm: ray.lambda_nm,
+                        medium: ray.medium,
+                        stokes: stokes_out,
+                        initial_power: ray.initial_power,
+                        opl_mm: opl_end,
+                        phase_shift_rad: ray.phase_shift_rad,
+                        bounce: next_bounce,
+                        is_ghost: ray.is_ghost,
+                        source_id: ray.source_id,
+                        pupil_coord: ray.pupil_coord,
+                        interacted: ray.interacted,
                     });
                 }
             }
@@ -461,7 +518,6 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                     }
                 }
                 if !valid_orders.is_empty() {
-                    // Energy-conserving order weights (0th and +-1st carry dominant power, higher orders taper).
                     let weights: Vec<f64> = valid_orders
                         .iter()
                         .map(|(m, _)| 1.0 / (1.0 + (*m as f64).powi(2)))
@@ -475,10 +531,10 @@ pub fn trace_scene(scene: &Scene) -> TraceResult {
                             dir: d_out,
                             lambda_nm: ray.lambda_nm,
                             medium: ray.medium,
-                            power_s: ray.power_s * frac,
-                            power_p: ray.power_p * frac,
+                            stokes: ray.stokes.scale(frac),
                             initial_power: ray.initial_power,
                             opl_mm: opl_end,
+                            phase_shift_rad: ray.phase_shift_rad,
                             bounce: next_bounce,
                             is_ghost: ray.is_ghost,
                             source_id: ray.source_id,
@@ -510,7 +566,7 @@ fn emit_source_rays(src: &LightSource, ambient: Material, queue: &mut VecDeque<A
             beam_width,
             ray_count,
         } => {
-            let n = ray_count.clamp(1, 201);
+            let n = ray_count.clamp(1, 251);
             if n == 1 {
                 vec![(src.position, dir0, 0.0)]
             } else {
@@ -527,7 +583,7 @@ fn emit_source_rays(src: &LightSource, ambient: Material, queue: &mut VecDeque<A
             half_angle_deg,
             ray_count,
         } => {
-            let n = ray_count.clamp(1, 201);
+            let n = ray_count.clamp(1, 251);
             if n == 1 {
                 vec![(src.position, dir0, 0.0)]
             } else {
@@ -546,7 +602,7 @@ fn emit_source_rays(src: &LightSource, ambient: Material, queue: &mut VecDeque<A
 
     let total_rays = (geom_rays.len() * wavelengths.len()) as f64;
     let per_ray_power = src.power_mw / total_rays;
-    let (ps, pp) = src.polarization.split_power(per_ray_power);
+    let stokes = src.polarization.to_stokes(per_ray_power);
 
     for &lam in &wavelengths {
         for &(origin, dir, pupil_coord) in &geom_rays {
@@ -555,10 +611,10 @@ fn emit_source_rays(src: &LightSource, ambient: Material, queue: &mut VecDeque<A
                 dir,
                 lambda_nm: lam,
                 medium: ambient,
-                power_s: ps,
-                power_p: pp,
+                stokes,
                 initial_power: per_ray_power,
                 opl_mm: 0.0,
+                phase_shift_rad: 0.0,
                 bounce: 0,
                 is_ghost: false,
                 source_id: src.id,
@@ -616,10 +672,18 @@ fn intersect_element(
             conic,
             half_height,
             reflectivity,
+            hole_half_height,
         } => {
-            if let Some((t, pt, n)) =
-                intersect_conic_local(lo, ld, 0.0, radius, conic, half_height.max(0.2))
-            {
+            if let Some((t, pt, n)) = intersect_surface_local(
+                lo,
+                ld,
+                0.0,
+                radius,
+                conic,
+                Asphere::ZERO,
+                hole_half_height,
+                half_height.max(0.2),
+            ) {
                 consider(t, pt, n, SurfaceHitKind::Mirror { reflectivity });
             }
         }
@@ -633,13 +697,27 @@ fn intersect_element(
             half_height,
             material,
             coating,
+            a4_front,
+            a6_front,
+            a4_back,
+            a6_back,
         } => {
             let tc = thickness.max(0.2);
-            let h = effective_lens_half_height(half_height, r1, k1, r2, k2, tc);
+            let asph1 = Asphere {
+                a4: a4_front,
+                a6: a6_front,
+            };
+            let asph2 = Asphere {
+                a4: a4_back,
+                a6: a6_back,
+            };
+            let h = effective_lens_half_height_asph(half_height, r1, k1, asph1, r2, k2, asph2, tc);
             let x1 = -0.5 * tc;
             let x2 = 0.5 * tc;
 
-            if let Some((t, pt, n)) = intersect_conic_local(lo, ld, x1, r1, k1, h) {
+            if let Some((t, pt, n)) =
+                intersect_surface_local(lo, ld, x1, r1, k1, asph1, 0.0, h)
+            {
                 consider(
                     t,
                     pt,
@@ -651,8 +729,9 @@ fn intersect_element(
                     },
                 );
             }
-            if let Some((t, pt, n_minus_x)) = intersect_conic_local(lo, ld, x2, r2, k2, h) {
-                // Outward normal of back surface points +x (from glass side_a into ambient side_b).
+            if let Some((t, pt, n_minus_x)) =
+                intersect_surface_local(lo, ld, x2, r2, k2, asph2, 0.0, h)
+            {
                 consider(
                     t,
                     pt,
@@ -664,9 +743,8 @@ fn intersect_element(
                     },
                 );
             }
-            // Absorbing blackened ground lens edges (top and bottom rims).
-            let z1 = conic_sag(h, r1, k1).unwrap_or(0.0);
-            let z2 = conic_sag(h, r2, k2).unwrap_or(0.0);
+            let z1 = conic_asphere_sag(h, r1, k1, asph1).unwrap_or(0.0);
+            let z2 = conic_asphere_sag(h, r2, k2, asph2).unwrap_or(0.0);
             let top_a = Vec2::new(x1 + z1, h);
             let top_b = Vec2::new(x2 + z2, h);
             let bot_a = Vec2::new(x1 + z1, -h);
@@ -711,7 +789,6 @@ fn intersect_element(
                 );
             }
             if let Some((t, pt, n_minus_x)) = intersect_conic_local(lo, ld, x2, r2, 0.0, h) {
-                // Cemented interface: normal points +x from mat1 (left) to mat2 (right).
                 consider(
                     t,
                     pt,
@@ -818,6 +895,27 @@ fn intersect_element(
                         max_order,
                         mode,
                         tangent_world,
+                    },
+                );
+            }
+        }
+
+        ElementKind::Waveplate {
+            half_height,
+            kind,
+            axis_deg,
+        } => {
+            let h = half_height.max(0.5);
+            if let Some((t, pt, n)) = intersect_conic_local(lo, ld, 0.0, 0.0, 0.0, h) {
+                let forward_axis_world = el.dir_local_to_world(Vec2::X).normalized();
+                consider(
+                    t,
+                    pt,
+                    n,
+                    SurfaceHitKind::Waveplate {
+                        kind,
+                        axis_deg,
+                        forward_axis_world,
                     },
                 );
             }

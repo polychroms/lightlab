@@ -1,29 +1,38 @@
 use serde::{Deserialize, Serialize};
 
 use crate::optics::material::Material;
-use crate::optics::{Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_E, LAMBDA_F, LAMBDA_G};
+use crate::optics::{Stokes, Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_E, LAMBDA_F, LAMBDA_G};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PolarizationMode {
     Unpolarized,
     SPolarized,
     PPolarized,
+    LinearAngle { deg: f64 },
+    CircularRight,
+    CircularLeft,
 }
 
 impl PolarizationMode {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Unpolarized => "Unpolarized (50/50)",
-            Self::SPolarized => "s-Polarized (TE)",
-            Self::PPolarized => "p-Polarized (TM)",
+            Self::SPolarized => "s-Polarized (90° TE)",
+            Self::PPolarized => "p-Polarized (0° TM)",
+            Self::LinearAngle { .. } => "Linear (Custom Angle)",
+            Self::CircularRight => "Circular Right (RCP)",
+            Self::CircularLeft => "Circular Left (LCP)",
         }
     }
 
-    pub fn split_power(&self, total_mw: f64) -> (f64, f64) {
+    pub fn to_stokes(self, total_mw: f64) -> Stokes {
         match self {
-            Self::Unpolarized => (0.5 * total_mw, 0.5 * total_mw),
-            Self::SPolarized => (total_mw, 0.0),
-            Self::PPolarized => (0.0, total_mw),
+            Self::Unpolarized => Stokes::unpolarized(total_mw),
+            Self::PPolarized => Stokes::linear_deg(total_mw, 0.0),
+            Self::SPolarized => Stokes::linear_deg(total_mw, 90.0),
+            Self::LinearAngle { deg } => Stokes::linear_deg(total_mw, deg),
+            Self::CircularRight => Stokes::circular(total_mw, true),
+            Self::CircularLeft => Stokes::circular(total_mw, false),
         }
     }
 }
@@ -44,7 +53,6 @@ impl SpectrumMode {
         }
     }
 
-    /// Returns wavelengths in nm; the first or middle reference wavelength is used as primary d-line when polychromatic.
     pub fn wavelengths(&self) -> Vec<f64> {
         match *self {
             Self::Monochromatic { lambda_nm } => vec![lambda_nm.clamp(200.0, 2000.0)],
@@ -77,12 +85,10 @@ pub struct LightSource {
     pub name: String,
     pub enabled: bool,
     pub position: Vec2,
-    /// Propagation direction in degrees (0 deg = +x).
     pub angle_deg: f64,
     pub kind: SourceKind,
     pub spectrum: SpectrumMode,
     pub polarization: PolarizationMode,
-    /// Total emitted optical power in milliwatts (mW).
     pub power_mw: f64,
 }
 
@@ -102,14 +108,28 @@ pub enum GratingMode {
     Reflection,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolarizerKind {
+    LinearPolarizer,
+    QuarterWavePlate,
+    HalfWavePlate,
+}
+
+impl PolarizerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LinearPolarizer => "Linear Polarizer (Malus)",
+            Self::QuarterWavePlate => "Quarter-Wave Plate (λ/4)",
+            Self::HalfWavePlate => "Half-Wave Plate (λ/2)",
+        }
+    }
+}
+
 /// Coating / Fresnel behavior on refractive glass surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Coating {
-    /// Uncoated dielectric: exact Fresnel Rs, Rp reflections & losses.
     Uncoated,
-    /// Ideal anti-reflection coating: zero surface reflection (except Total Internal Reflection).
     IdealAR,
-    /// Single-layer / broadband AR with fixed residual power reflectance (e.g. 0.005 = 0.5%).
     ResidualAR { reflectance: f64 },
 }
 
@@ -125,14 +145,16 @@ impl Coating {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ElementKind {
-    /// Flat (radius == 0) or Conic (spherical K=0, parabolic K=-1, hyperbolic K<-1) mirror.
+    /// Flat (radius == 0) or Conic mirror, with optional central Cassegrain hole `hole_half_height`.
     Mirror {
         radius: f64,
         conic: f64,
         half_height: f64,
         reflectivity: f64,
+        #[serde(default)]
+        hole_half_height: f64,
     },
-    /// Exact thick spherical or conic singlet lens with two real refracting surfaces and absorbing rim.
+    /// Exact thick spherical, conic, or even-aspheric singlet lens.
     ThickLens {
         r1: f64,
         k1: f64,
@@ -142,6 +164,14 @@ pub enum ElementKind {
         half_height: f64,
         material: Material,
         coating: Coating,
+        #[serde(default)]
+        a4_front: f64,
+        #[serde(default)]
+        a6_front: f64,
+        #[serde(default)]
+        a4_back: f64,
+        #[serde(default)]
+        a6_back: f64,
     },
     /// Exact 3-surface cemented doublet lens (e.g. crown + flint Fraunhofer achromat).
     DoubletLens {
@@ -179,7 +209,14 @@ pub enum ElementKind {
         max_order: i32,
         mode: GratingMode,
     },
-    /// Absorbing sensor screen that logs exact hit position, angle, wavelength, power, OPL & polarization.
+    /// Mueller-matrix polarization optic: Linear Polarizer (Malus's law), Quarter-Wave, or Half-Wave plate.
+    Waveplate {
+        half_height: f64,
+        kind: PolarizerKind,
+        /// Transmission axis (for Linear Polarizer) or fast axis (for Waveplate) in degrees [0=p, 90=s].
+        axis_deg: f64,
+    },
+    /// Absorbing sensor screen logging exact hit position, angle, wavelength, Stokes vector, OPL & phase.
     Detector {
         half_height: f64,
     },
@@ -191,7 +228,6 @@ pub struct OpticalElement {
     pub name: String,
     pub enabled: bool,
     pub position: Vec2,
-    /// Rotation angle in degrees (0 deg = optical axis aligned with +x).
     pub angle_deg: f64,
     pub kind: ElementKind,
 }
@@ -210,12 +246,29 @@ impl OpticalElement {
                     "Conic Mirror"
                 }
             }
-            ElementKind::ThickLens { .. } => "Thick Lens",
+            ElementKind::ThickLens {
+                a4_front,
+                a6_front,
+                a4_back,
+                a6_back,
+                ..
+            } => {
+                if a4_front.abs() > 1e-20
+                    || a6_front.abs() > 1e-24
+                    || a4_back.abs() > 1e-20
+                    || a6_back.abs() > 1e-24
+                {
+                    "Aspheric Thick Lens"
+                } else {
+                    "Thick Lens"
+                }
+            }
             ElementKind::DoubletLens { .. } => "Achromatic Doublet",
             ElementKind::Prism { .. } => "Prism",
             ElementKind::BeamSplitter { .. } => "Beam Splitter",
             ElementKind::Aperture { .. } => "Aperture Stop",
             ElementKind::Grating { .. } => "Diffraction Grating",
+            ElementKind::Waveplate { kind, .. } => kind.label(),
             ElementKind::Detector { .. } => "Detector",
         }
     }
@@ -242,9 +295,7 @@ pub struct SimulationSettings {
     pub ambient: Material,
     pub max_bounces: u32,
     pub min_power_fraction: f64,
-    /// Spawn secondary Fresnel ghost reflection rays at uncoated/AR dielectric interfaces.
     pub trace_fresnel_ghosts: bool,
-    /// Maximum world ray extent (mm) for rays that leave the bench without hitting an absorber.
     pub max_ray_length_mm: f64,
 }
 

@@ -1,8 +1,8 @@
 [package]
 name = "lightlab"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2021"
-description = "Precision 2D scientific optics simulator with exact Sellmeier dispersion, Fresnel polarization, conic surfaces, ABCD paraxial analysis, and wavefront OPD diagnostics"
+description = "Precision 2D scientific optics studio & CLI with Sellmeier dispersion, Mueller-Stokes polarization, conic/aspheric ray tracing, ABCD paraxial solver, optimizer, and SVG/PNG export"
 license = "MIT"
 repository = "https://github.com/polychroms/lightlab"
 

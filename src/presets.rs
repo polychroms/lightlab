@@ -1,12 +1,13 @@
 use crate::optics::elements::{
-    Coating, ElementKind, GratingMode, LightSource, OpticalElement, PolarizationMode, Scene,
-    SimulationSettings, SourceKind, SpectrumMode,
+    Coating, ElementKind, GratingMode, LightSource, OpticalElement, PolarizationMode,
+    PolarizerKind, Scene, SimulationSettings, SourceKind, SpectrumMode,
 };
 use crate::optics::material::Material;
 use crate::optics::{Vec2, LAMBDA_D};
 
 pub struct PresetInfo {
     pub id: &'static str,
+    pub category: &'static str,
     pub name: &'static str,
     pub summary: &'static str,
 }
@@ -14,54 +15,108 @@ pub struct PresetInfo {
 pub const PRESETS: &[PresetInfo] = &[
     PresetInfo {
         id: "biconvex_aberration",
-        name: "1. Thick Biconvex Lens (Spherical + Chromatic)",
+        category: "Lenses & Aberrations",
+        name: "1. Thick Biconvex Singlet (Spherical + Chromatic)",
         summary: "N-BK7 f~100 mm singlet with Fraunhofer F-d-C wavelengths showing real spherical & chromatic aberration.",
     },
     PresetInfo {
         id: "achromatic_doublet",
+        category: "Lenses & Aberrations",
         name: "2. Fraunhofer Achromatic Doublet (N-BK7 / N-F2)",
-        summary: "Cemented crown+flint doublet engineered so F (486 nm) and C (656 nm) foci coincide to < 0.05 mm.",
+        summary: "Cemented crown+flint doublet engineered so F (486 nm) and C (656 nm) foci coincide to < 0.01 mm.",
+    },
+    PresetInfo {
+        id: "aspheric_collimator",
+        category: "Lenses & Aberrations",
+        name: "3. Aspheric Laser Singlet (Diffraction-Limited)",
+        summary: "High-NA N-LAK9 aspheric singlet eliminating spherical aberration via conic + A4 polynomial sag.",
     },
     PresetInfo {
         id: "parabolic_mirror",
-        name: "3. Parabolic Reflector (Zero Spherical Aberration)",
+        category: "Reflectors & Telescopes",
+        name: "4. Parabolic Reflector (Zero Spherical Aberration)",
         summary: "Conic K = -1 parabolic mirror focusing collimated light to an exact point (OPD = 0, Strehl = 1.0).",
     },
     PresetInfo {
-        id: "dispersive_prism",
-        name: "4. N-SF11 Dispersive Prism Spectrometer",
-        summary: "60 deg dense flint prism splitting 7-wavelength white light via exact Sellmeier dispersion.",
+        id: "cassegrain_telescope",
+        category: "Reflectors & Telescopes",
+        name: "5. Cassegrain Reflecting Telescope (f = 360 mm)",
+        summary: "Parabolic primary (K1=-1, central hole) + hyperbolic secondary (K2=-4) giving zero spherical aberration.",
     },
     PresetInfo {
-        id: "brewster_tir",
-        name: "5. Total Internal Reflection & Brewster Plate",
-        summary: "p-polarized laser probing exact Brewster's angle (Rp = 0) on N-BK7 slab and TIR in a 90 deg Porro prism.",
+        id: "newtonian_telescope",
+        category: "Reflectors & Telescopes",
+        name: "6. Newtonian Reflector + 45° Diagonal",
+        summary: "Parabolic primary mirror folded 90 deg by a flat secondary mirror to a side focal sensor.",
     },
     PresetInfo {
         id: "keplerian_telescope",
-        name: "6. Keplerian 3x Beam Expander / Telescope",
+        category: "Reflectors & Telescopes",
+        name: "7. Keplerian 3x Beam Expander / Telescope",
         summary: "Afocal two-lens system (f1 = 150 mm, f2 = 50 mm) with ABCD C ~ 0 and exact -3x angular magnification.",
     },
     PresetInfo {
+        id: "dispersive_prism",
+        category: "Spectroscopy & Dispersion",
+        name: "8. N-SF11 Dispersive Prism Spectrometer",
+        summary: "60 deg dense flint prism splitting 7-wavelength white light via exact Sellmeier dispersion.",
+    },
+    PresetInfo {
         id: "grating_spectrometer",
-        name: "7. Diffraction Grating Spectrometer (600 l/mm)",
+        category: "Spectroscopy & Dispersion",
+        name: "9. Diffraction Grating Spectrometer (600 l/mm)",
         summary: "Transmission grating resolving polychromatic light into m = 0, +/-1, +/-2 diffraction orders.",
     },
     PresetInfo {
+        id: "brewster_tir",
+        category: "Polarization & Interferometry",
+        name: "10. Brewster Window & Porro TIR Retroreflector",
+        summary: "p-polarized laser at exact Brewster's angle (Rp = 0) on N-BK7 plate + 90 deg TIR Porro prism.",
+    },
+    PresetInfo {
+        id: "malus_isolator",
+        category: "Polarization & Interferometry",
+        name: "11. Malus's Law (3-Polarizer) & Quarter-Wave Isolator",
+        summary: "Top: 0° -> 45° -> 90° polarizers transmitting 12.5%. Bottom: Polarizer + λ/4 plate + Mirror optical isolator.",
+    },
+    PresetInfo {
         id: "michelson_interferometer",
-        name: "8. Beamsplitter Interferometer (OPL Probe)",
-        summary: "50/50 beam splitter and dual mirrors recombining paths onto a detector with exact OPL spread readout.",
+        category: "Polarization & Interferometry",
+        name: "12. Michelson Interferometer (Coherent Phasor)",
+        summary: "50/50 beam splitter and dual mirrors recombining paths onto a detector with coherent phase interference.",
     },
 ];
+
+/// Resolve preset by exact ID, 1-based index ("1".."12"), or case-insensitive substring.
+pub fn resolve_preset_id(query: &str) -> Option<&'static str> {
+    let q = query.trim().to_ascii_lowercase();
+    if let Ok(idx) = q.parse::<usize>() {
+        if (1..=PRESETS.len()).contains(&idx) {
+            return Some(PRESETS[idx - 1].id);
+        }
+    }
+    if let Some(p) = PRESETS.iter().find(|p| p.id == q) {
+        return Some(p.id);
+    }
+    let q_norm = q.replace('-', "_");
+    PRESETS
+        .iter()
+        .find(|p| p.id.contains(&q_norm) || p.name.to_ascii_lowercase().contains(&q))
+        .map(|p| p.id)
+}
 
 pub fn build_preset(id: &str) -> Scene {
     match id {
         "achromatic_doublet" => preset_achromatic_doublet(),
+        "aspheric_collimator" => preset_aspheric_collimator(),
         "parabolic_mirror" => preset_parabolic_mirror(),
-        "dispersive_prism" => preset_dispersive_prism(),
-        "brewster_tir" => preset_brewster_tir(),
+        "cassegrain_telescope" => preset_cassegrain_telescope(),
+        "newtonian_telescope" => preset_newtonian_telescope(),
         "keplerian_telescope" => preset_keplerian_telescope(),
+        "dispersive_prism" => preset_dispersive_prism(),
         "grating_spectrometer" => preset_grating_spectrometer(),
+        "brewster_tir" => preset_brewster_tir(),
+        "malus_isolator" => preset_malus_isolator(),
         "michelson_interferometer" => preset_michelson_interferometer(),
         _ => preset_biconvex_aberration(),
     }
@@ -70,7 +125,7 @@ pub fn build_preset(id: &str) -> Scene {
 fn preset_biconvex_aberration() -> Scene {
     Scene {
         name: "Thick Biconvex Lens (N-BK7)".into(),
-        description: "Compare spherical & chromatic aberration against Preset 2 (Achromatic Doublet). Try sliding the Detector or switching Conic K.".into(),
+        description: "Compare spherical & chromatic aberration against Preset 2 (Achromat) or click 'Optimize Bending / Asphere'!".into(),
         settings: SimulationSettings {
             trace_fresnel_ghosts: false,
             ..Default::default()
@@ -105,6 +160,10 @@ fn preset_biconvex_aberration() -> Scene {
                     half_height: 24.0,
                     material: Material::NBk7,
                     coating: Coating::IdealAR,
+                    a4_front: 0.0,
+                    a6_front: 0.0,
+                    a4_back: 0.0,
+                    a6_back: 0.0,
                 },
             },
             OpticalElement {
@@ -121,11 +180,9 @@ fn preset_biconvex_aberration() -> Scene {
 }
 
 fn preset_achromatic_doublet() -> Scene {
-    // Fraunhofer cemented doublet (N-BK7 crown + N-F2 flint), thick-lens tuned for EFL ~ 100 mm
-    // and F-line (486.13 nm) = C-line (656.27 nm) paraxial back focus (|LCA| < 0.05 mm) + low spherical aberration.
     Scene {
         name: "Fraunhofer Achromatic Doublet".into(),
-        description: "Cemented N-BK7 + N-F2 doublet: F (486 nm) and C (656 nm) converge to the same focus while spherical aberration is minimized.".into(),
+        description: "Cemented N-BK7 + N-F2 doublet: F (486 nm) and C (656 nm) converge to the exact same paraxial focus.".into(),
         settings: SimulationSettings {
             trace_fresnel_ghosts: false,
             ..Default::default()
@@ -176,10 +233,79 @@ fn preset_achromatic_doublet() -> Scene {
     }
 }
 
+fn preset_aspheric_collimator() -> Scene {
+    // Plano-convex hyperboloid singlet: a plano-convex lens with flat front (R1=0) and hyperbolic back
+    // OR convex front with K1 = -n^2? Wait: for collimated light entering a FLAT front face (no refraction!)
+    // and exiting a convex/hyperbolic? No: entering a hyperbolic front face of index n from vacuum focuses
+    // inside glass, whereas a plano-convex with flat front and hyperbolic back R2 = -(n-1)*f, K2 = -n^2
+    // focuses collimated light in air with ZERO spherical aberration at ANY aperture!!
+    // Check: n = N-LAK9 nd = 1.691002 => K2 = -n^2 = -2.859488, R2 = -(n - 1)*60 = -41.4601 mm -> exact f = 60 mm, Strehl = 1.0000!
+    let n = Material::NLak9.nd();
+    let f = 60.0;
+    let r2 = -(n - 1.0) * f;
+    let k2 = -(n * n);
+    Scene {
+        name: "Diffraction-Perfect Hyperbolic Asphere".into(),
+        description: "Exact Cartesian oval / hyperbolic plano-convex singlet (K2 = -n^2): focuses f/1.5 beam with ZERO spherical aberration (Strehl = 1.000)! Set K2 = 0 to compare.".into(),
+        settings: SimulationSettings {
+            trace_fresnel_ghosts: false,
+            ..Default::default()
+        },
+        sources: vec![LightSource {
+            id: 1,
+            name: "f/1.5 Laser Beam".into(),
+            enabled: true,
+            position: Vec2::new(-70.0, 0.0),
+            angle_deg: 0.0,
+            kind: SourceKind::Collimated {
+                beam_width: 40.0,
+                ray_count: 21,
+            },
+            spectrum: SpectrumMode::Monochromatic {
+                lambda_nm: LAMBDA_D,
+            },
+            polarization: PolarizationMode::Unpolarized,
+            power_mw: 10.0,
+        }],
+        elements: vec![
+            OpticalElement {
+                id: 2,
+                name: "N-LAK9 Asphere (f=60mm)".into(),
+                enabled: true,
+                position: Vec2::new(0.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::ThickLens {
+                    r1: 0.0,
+                    k1: 0.0,
+                    r2,
+                    k2,
+                    thickness: 9.0,
+                    half_height: 24.0,
+                    material: Material::NLak9,
+                    coating: Coating::IdealAR,
+                    a4_front: 0.0,
+                    a6_front: 0.0,
+                    a4_back: 0.0,
+                    a6_back: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 3,
+                name: "Exact Focus Sensor".into(),
+                enabled: true,
+                position: Vec2::new(64.5, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Detector { half_height: 16.0 },
+            },
+        ],
+        next_id: 10,
+    }
+}
+
 fn preset_parabolic_mirror() -> Scene {
     Scene {
         name: "Parabolic Mirror (K = -1)".into(),
-        description: "Change Conic K from -1.0 (parabola, exact point focus, Strehl = 1.0) to 0.0 (sphere) to measure spherical aberration and caustic formation.".into(),
+        description: "Change Conic K from -1.0 (parabola, exact point focus, Strehl = 1.0) to 0.0 (sphere) to measure spherical aberration.".into(),
         settings: SimulationSettings::default(),
         sources: vec![LightSource {
             id: 1,
@@ -208,8 +334,177 @@ fn preset_parabolic_mirror() -> Scene {
                 conic: -1.0,
                 half_height: 50.0,
                 reflectivity: 0.99,
+                hole_half_height: 0.0,
             },
         }],
+        next_id: 10,
+    }
+}
+
+fn preset_cassegrain_telescope() -> Scene {
+    // Classical Cassegrain telescope:
+    // Primary at x = +80, R1 = -240 (f1 = 120 mm), K1 = -1.0 (paraboloid), central hole = 10 mm.
+    // Secondary at x = 0, R2 = -120 (f2 = -60 mm), K2 = -((m+1)/(m-1))^2 = -4.0 (hyperboloid for m = 3).
+    // Exact EFL = 360 mm, Cassegrain focus at x = +120 mm (40 mm behind primary vertex), zero spherical aberration!
+    Scene {
+        name: "Classical Cassegrain Telescope (f = 360 mm)".into(),
+        description: "Parabolic primary (K1=-1) + hyperbolic secondary (K2=-4, m=3x) folding 360 mm EFL into an 80 mm tube with Strehl = 1.000!".into(),
+        settings: SimulationSettings::default(),
+        sources: vec![
+            LightSource {
+                id: 1,
+                name: "Starlight Upper Pupil".into(),
+                enabled: true,
+                position: Vec2::new(-120.0, 32.0),
+                angle_deg: 0.0,
+                kind: SourceKind::Collimated {
+                    beam_width: 24.0,
+                    ray_count: 9,
+                },
+                spectrum: SpectrumMode::Monochromatic {
+                    lambda_nm: LAMBDA_D,
+                },
+                polarization: PolarizationMode::Unpolarized,
+                power_mw: 5.0,
+            },
+            LightSource {
+                id: 2,
+                name: "Starlight Lower Pupil".into(),
+                enabled: true,
+                position: Vec2::new(-120.0, -32.0),
+                angle_deg: 0.0,
+                kind: SourceKind::Collimated {
+                    beam_width: 24.0,
+                    ray_count: 9,
+                },
+                spectrum: SpectrumMode::Monochromatic {
+                    lambda_nm: LAMBDA_D,
+                },
+                polarization: PolarizationMode::Unpolarized,
+                power_mw: 5.0,
+            },
+        ],
+        elements: vec![
+            OpticalElement {
+                id: 3,
+                name: "Hyperbolic Secondary (K=-4)".into(),
+                enabled: true,
+                position: Vec2::new(0.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Mirror {
+                    radius: -120.0,
+                    conic: -4.0,
+                    half_height: 16.5,
+                    reflectivity: 0.99,
+                    hole_half_height: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 4,
+                name: "Parabolic Primary (K=-1)".into(),
+                enabled: true,
+                position: Vec2::new(80.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Mirror {
+                    radius: -240.0,
+                    conic: -1.0,
+                    half_height: 48.0,
+                    reflectivity: 0.99,
+                    hole_half_height: 10.0,
+                },
+            },
+            OpticalElement {
+                id: 5,
+                name: "Cassegrain Focal Plane".into(),
+                enabled: true,
+                position: Vec2::new(120.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Detector { half_height: 16.0 },
+            },
+        ],
+        next_id: 10,
+    }
+}
+
+fn preset_newtonian_telescope() -> Scene {
+    // Parabolic primary at x = 100, R = -320 (f = 160 mm -> primary focus at x = -60).
+    // 45 deg Newtonian flat secondary at x = -10, y = 0 folds focus 50 mm UP to (x = -10, y = +50)!
+    Scene {
+        name: "Newtonian Reflector Telescope".into(),
+        description: "f = 160 mm parabolic primary mirror folded by a 45° diagonal flat secondary to an exact diffraction-free side focus at (-10, +50) mm.".into(),
+        settings: SimulationSettings::default(),
+        sources: vec![
+            LightSource {
+                id: 1,
+                name: "Upper Starlight".into(),
+                enabled: true,
+                position: Vec2::new(-120.0, 30.0),
+                angle_deg: 0.0,
+                kind: SourceKind::Collimated {
+                    beam_width: 20.0,
+                    ray_count: 7,
+                },
+                spectrum: SpectrumMode::Monochromatic {
+                    lambda_nm: LAMBDA_D,
+                },
+                polarization: PolarizationMode::Unpolarized,
+                power_mw: 5.0,
+            },
+            LightSource {
+                id: 2,
+                name: "Lower Starlight".into(),
+                enabled: true,
+                position: Vec2::new(-120.0, -30.0),
+                angle_deg: 0.0,
+                kind: SourceKind::Collimated {
+                    beam_width: 20.0,
+                    ray_count: 7,
+                },
+                spectrum: SpectrumMode::Monochromatic {
+                    lambda_nm: LAMBDA_D,
+                },
+                polarization: PolarizationMode::Unpolarized,
+                power_mw: 5.0,
+            },
+        ],
+        elements: vec![
+            OpticalElement {
+                id: 3,
+                name: "Parabolic Primary (f=160mm)".into(),
+                enabled: true,
+                position: Vec2::new(100.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Mirror {
+                    radius: -320.0,
+                    conic: -1.0,
+                    half_height: 48.0,
+                    reflectivity: 0.99,
+                    hole_half_height: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 4,
+                name: "Newtonian Diagonal (45°)".into(),
+                enabled: true,
+                position: Vec2::new(-10.0, 0.0),
+                angle_deg: 45.0,
+                kind: ElementKind::Mirror {
+                    radius: 0.0,
+                    conic: 0.0,
+                    half_height: 25.5,
+                    reflectivity: 0.99,
+                    hole_half_height: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 5,
+                name: "Side Focus Sensor".into(),
+                enabled: true,
+                position: Vec2::new(-10.0, 50.0),
+                angle_deg: 90.0,
+                kind: ElementKind::Detector { half_height: 16.0 },
+            },
+        ],
         next_id: 10,
     }
 }
@@ -224,12 +519,12 @@ fn preset_dispersive_prism() -> Scene {
         },
         sources: vec![LightSource {
             id: 1,
-            name: "White Narrow Beam".into(),
+            name: "White Pencil Beam".into(),
             enabled: true,
-            position: Vec2::new(-110.0, -25.0),
-            angle_deg: 18.0,
+            position: Vec2::new(-95.0, -44.2),
+            angle_deg: 35.0,
             kind: SourceKind::Collimated {
-                beam_width: 4.0,
+                beam_width: 2.0,
                 ray_count: 3,
             },
             spectrum: SpectrumMode::Visible7,
@@ -254,9 +549,9 @@ fn preset_dispersive_prism() -> Scene {
                 id: 3,
                 name: "Spectrum Screen".into(),
                 enabled: true,
-                position: Vec2::new(130.0, -55.0),
+                position: Vec2::new(125.0, -64.0),
                 angle_deg: -35.0,
-                kind: ElementKind::Detector { half_height: 55.0 },
+                kind: ElementKind::Detector { half_height: 45.0 },
             },
         ],
         next_id: 10,
@@ -264,11 +559,9 @@ fn preset_dispersive_prism() -> Scene {
 }
 
 fn preset_brewster_tir() -> Scene {
-    // Brewster angle for Air/Vacuum -> N-BK7 at d-line: atan(1.5168) = 56.6038 deg.
-    // Tilt slab by 56.6038 deg so horizontal p-polarized laser hits at exact Brewster's angle (Rp = 0, no reflection!).
     Scene {
         name: "Brewster Window & Porro TIR".into(),
-        description: "Top: p-polarized laser hits N-BK7 slab at exact Brewster's angle (56.604 deg, Rp = 0 -> zero ghost!). Switch polarization to s-Pol to see reflection appear. Bottom: 90 deg Porro prism retroreflection via Total Internal Reflection.".into(),
+        description: "Top: p-polarized laser hits N-BK7 slab at exact Brewster's angle (56.604 deg, Rp = 0 -> zero ghost!). Bottom: 90 deg Porro prism retroreflection via TIR.".into(),
         settings: SimulationSettings {
             trace_fresnel_ghosts: true,
             ..Default::default()
@@ -318,6 +611,10 @@ fn preset_brewster_tir() -> Scene {
                     half_height: 30.0,
                     material: Material::NBk7,
                     coating: Coating::Uncoated,
+                    a4_front: 0.0,
+                    a6_front: 0.0,
+                    a4_back: 0.0,
+                    a6_back: 0.0,
                 },
             },
             OpticalElement {
@@ -346,11 +643,128 @@ fn preset_brewster_tir() -> Scene {
     }
 }
 
+fn preset_malus_isolator() -> Scene {
+    Scene {
+        name: "Malus's Law & Quarter-Wave Optical Isolator".into(),
+        description: "Top: Unpolarized 10 mW through 0° -> 45° -> 90° polarizers transmits 1.25 mW (12.5%); disable middle 45° polarizer to see 0 mW extinction! Bottom: 0° Polarizer + 45° λ/4 Waveplate + Mirror blocks 100% of back-reflected light.".into(),
+        settings: SimulationSettings::default(),
+        sources: vec![
+            LightSource {
+                id: 1,
+                name: "Malus Test Beam (10 mW)".into(),
+                enabled: true,
+                position: Vec2::new(-120.0, 35.0),
+                angle_deg: 0.0,
+                kind: SourceKind::Collimated {
+                    beam_width: 14.0,
+                    ray_count: 5,
+                },
+                spectrum: SpectrumMode::Monochromatic { lambda_nm: 532.0 },
+                polarization: PolarizationMode::Unpolarized,
+                power_mw: 10.0,
+            },
+            LightSource {
+                id: 2,
+                name: "Isolator Laser (p-Pol)".into(),
+                enabled: true,
+                position: Vec2::new(-120.0, -35.0),
+                angle_deg: 0.0,
+                kind: SourceKind::SingleRay,
+                spectrum: SpectrumMode::Monochromatic { lambda_nm: 632.8 },
+                polarization: PolarizationMode::PPolarized,
+                power_mw: 10.0,
+            },
+        ],
+        elements: vec![
+            OpticalElement {
+                id: 3,
+                name: "Pol 1 (0° p-Axis)".into(),
+                enabled: true,
+                position: Vec2::new(-50.0, 35.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Waveplate {
+                    half_height: 18.0,
+                    kind: PolarizerKind::LinearPolarizer,
+                    axis_deg: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 4,
+                name: "Pol 2 (45° Bridge)".into(),
+                enabled: true,
+                position: Vec2::new(10.0, 35.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Waveplate {
+                    half_height: 18.0,
+                    kind: PolarizerKind::LinearPolarizer,
+                    axis_deg: 45.0,
+                },
+            },
+            OpticalElement {
+                id: 5,
+                name: "Pol 3 (90° s-Analyzer)".into(),
+                enabled: true,
+                position: Vec2::new(70.0, 35.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Waveplate {
+                    half_height: 18.0,
+                    kind: PolarizerKind::LinearPolarizer,
+                    axis_deg: 90.0,
+                },
+            },
+            OpticalElement {
+                id: 6,
+                name: "Malus Power Meter".into(),
+                enabled: true,
+                position: Vec2::new(120.0, 35.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Detector { half_height: 20.0 },
+            },
+            // Optical isolator on bottom rail (y = -35)
+            OpticalElement {
+                id: 7,
+                name: "Isolator Polarizer (0°)".into(),
+                enabled: true,
+                position: Vec2::new(-45.0, -35.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Waveplate {
+                    half_height: 18.0,
+                    kind: PolarizerKind::LinearPolarizer,
+                    axis_deg: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 8,
+                name: "λ/4 Waveplate (45°)".into(),
+                enabled: true,
+                position: Vec2::new(20.0, -35.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Waveplate {
+                    half_height: 18.0,
+                    kind: PolarizerKind::QuarterWavePlate,
+                    axis_deg: 45.0,
+                },
+            },
+            OpticalElement {
+                id: 9,
+                name: "Retro Mirror".into(),
+                enabled: true,
+                position: Vec2::new(90.0, -35.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Mirror {
+                    radius: 0.0,
+                    conic: 0.0,
+                    half_height: 18.0,
+                    reflectivity: 1.0,
+                    hole_half_height: 0.0,
+                },
+            },
+        ],
+        next_id: 15,
+    }
+}
+
 fn preset_keplerian_telescope() -> Scene {
-    // Two N-BK7 symmetric biconvex thick lenses:
-    // Objective: R1=+153.5, R2=-153.5, t=6.0 -> EFL ~ 150 mm, H1/H2 ~ +-2.0 mm.
-    // Eyepiece:  R1=+50.5,  R2=-50.5,  t=5.0 -> EFL ~ 50 mm,  H1/H2 ~ +-1.7 mm.
-    // Spacing H2(obj) to H1(eye) = EFL1 + EFL2 -> afocal (ABCD C ~ 0, angular mag ~ -3x).
     Scene {
         name: "Keplerian 3x Telescope".into(),
         description: "Afocal 3x beam reducer / Keplerian telescope: check the ABCD matrix (C ~ 0, D ~ -3.0x angular magnification).".into(),
@@ -390,6 +804,10 @@ fn preset_keplerian_telescope() -> Scene {
                     half_height: 26.0,
                     material: Material::NBk7,
                     coating: Coating::IdealAR,
+                    a4_front: 0.0,
+                    a6_front: 0.0,
+                    a4_back: 0.0,
+                    a6_back: 0.0,
                 },
             },
             OpticalElement {
@@ -407,6 +825,10 @@ fn preset_keplerian_telescope() -> Scene {
                     half_height: 16.0,
                     material: Material::NBk7,
                     coating: Coating::IdealAR,
+                    a4_front: 0.0,
+                    a6_front: 0.0,
+                    a4_back: 0.0,
+                    a6_back: 0.0,
                 },
             },
             OpticalElement {
@@ -474,7 +896,7 @@ fn preset_grating_spectrometer() -> Scene {
 fn preset_michelson_interferometer() -> Scene {
     Scene {
         name: "Michelson Interferometer".into(),
-        description: "50/50 beam splitter splits laser into two equal arms (100 mm each) and recombines on Detector. Shift Mirror 1 by 0.01 mm and inspect exact OPL spread!".into(),
+        description: "50/50 beam splitter recombines two 100 mm arms coherently on Detector. Nudge Mirror 2 with Shift+Arrows (0.05 mm) or edit x to watch Coherent Power oscillate!".into(),
         settings: SimulationSettings {
             max_bounces: 16,
             ..Default::default()
@@ -513,6 +935,7 @@ fn preset_michelson_interferometer() -> Scene {
                     conic: 0.0,
                     half_height: 22.0,
                     reflectivity: 1.0,
+                    hole_half_height: 0.0,
                 },
             },
             OpticalElement {
@@ -526,6 +949,7 @@ fn preset_michelson_interferometer() -> Scene {
                     conic: 0.0,
                     half_height: 22.0,
                     reflectivity: 1.0,
+                    hole_half_height: 0.0,
                 },
             },
             OpticalElement {
