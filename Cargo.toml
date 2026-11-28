@@ -1,0 +1,28 @@
+[package]
+name = "lightlab"
+version = "0.1.0"
+edition = "2021"
+description = "Precision 2D scientific optics simulator with exact Sellmeier dispersion, Fresnel polarization, conic surfaces, ABCD paraxial analysis, and wavefront OPD diagnostics"
+license = "MIT"
+repository = "https://github.com/polychroms/lightlab"
+
+[lib]
+name = "lightlab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lightlab"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

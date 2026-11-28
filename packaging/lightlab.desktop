@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=LightLab
+GenericName=Scientific Optics Simulator
+Comment=Precision 2D optical bench with Sellmeier dispersion, Fresnel polarization, ABCD paraxial analysis, and wavefront OPD diagnostics
+Exec=lightlab
+TryExec=lightlab
+Icon=lightlab
+Terminal=false
+StartupNotify=true
+StartupWMClass=lightlab
+Categories=Science;Physics;
+Keywords=optics;light;lens;mirror;prism;refraction;raytracing;physics;sellmeier;fresnel;
+X-AppImage-Version=0.1.0
