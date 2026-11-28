@@ -17,4 +17,4 @@ cargo test
 ./packaging/build-appimage.sh
 ```
 
-The AppImage is generated at `dist/LightLab-0.1.0-x86_64.AppImage`.
+The AppImage is generated at `dist/LightLab-0.2.0-x86_64.AppImage`.

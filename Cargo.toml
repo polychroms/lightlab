@@ -1,6 +1,6 @@
 [package]
 name = "lightlab"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Precision 2D scientific optics simulator with exact Sellmeier dispersion, Fresnel polarization, conic surfaces, ABCD paraxial analysis, and wavefront OPD diagnostics"
 license = "MIT"
