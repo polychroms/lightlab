@@ -1,32 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <defs>
-    <radialGradient id="bg" cx="38%" cy="30%" r="75%">
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#152338"/>
       <stop offset="60%" stop-color="#0b111b"/>
       <stop offset="100%" stop-color="#060910"/>
-    </radialGradient>
-    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.75"/>
-      <stop offset="50%" stop-color="#1e293b"/>
-      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.65"/>
     </linearGradient>
-    <linearGradient id="glass" x1="15%" y1="10%" x2="85%" y2="90%">
+    <linearGradient id="glass" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
       <stop offset="0%" stop-color="#bae6fd" stop-opacity="0.42"/>
       <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.18"/>
       <stop offset="100%" stop-color="#0284c7" stop-opacity="0.28"/>
     </linearGradient>
-    <linearGradient id="glassEdge" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#e0f2fe"/>
-      <stop offset="55%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#7dd3fc"/>
-    </linearGradient>
   </defs>
 
   <!-- Rounded scientific badge -->
-  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#bg)" stroke="url(#rim)" stroke-width="5"/>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#bg)" stroke="#2b4568" stroke-width="5"/>
   <!-- Subtle optical axis reticle -->
-  <line x1="22" y1="128" x2="234" y2="128" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="6 6" opacity="0.22"/>
-  <circle cx="124" cy="128" r="88" fill="none" stroke="#38bdf8" stroke-width="1.5" opacity="0.12"/>
+  <line x1="22" y1="128" x2="234" y2="128" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="6 6" opacity="0.24"/>
+  <circle cx="124" cy="128" r="88" fill="none" stroke="#38bdf8" stroke-width="1.5" opacity="0.14"/>
 
   <!-- Incident collimated laser beam -->
   <line x1="22" y1="148" x2="91" y2="117" stroke="#e0f2fe" stroke-width="11" stroke-linecap="round" opacity="0.28"/>
@@ -45,7 +35,7 @@
   <line x1="159" y1="129" x2="234" y2="204" stroke="#a855f7" stroke-width="5" stroke-linecap="round"/>
 
   <!-- Equilateral crown/flint optical prism -->
-  <polygon points="124,42 52,196 196,196" fill="url(#glass)" stroke="url(#glassEdge)" stroke-width="5.5" stroke-linejoin="round"/>
+  <polygon points="124,42 52,196 196,196" fill="url(#glass)" stroke="#7dd3fc" stroke-width="5.5" stroke-linejoin="round"/>
   <!-- Specular bevel highlight on left prism face -->
   <line x1="124" y1="49" x2="62" y2="182" stroke="#ffffff" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
 
