@@ -37,6 +37,7 @@ use crate::ui::theme::{
 };
 
 const MAX_UNDO_HISTORY: usize = 64;
+const TUTORIAL_URL: &str = "https://youtu.be/pj4tZ_srBxA";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnalysisTab {
@@ -534,6 +535,15 @@ impl eframe::App for LightLabApp {
                             serde_json::to_string_pretty(&self.scene).unwrap_or_default();
                         self.show_json_modal = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.hyperlink_to(
+                            RichText::new("▶ Tutorial")
+                                .strong()
+                                .color(ACCENT_AMBER),
+                            TUTORIAL_URL,
+                        )
+                        .on_hover_text(format!("Watch LightLab tutorial ({TUTORIAL_URL})"));
+                    });
                 });
             });
 
@@ -1934,10 +1944,15 @@ impl LightLabApp {
                     ui.label("• Cascaded ABCD paraxial solver, Wavefront OPD, Strehl & Coherent Phasor Interferometry");
                     ui.label("• Built-in Coddington Bending & Aspheric Optimizer + Full Headless CLI");
                     ui.add_space(4.0);
-                    ui.hyperlink_to(
-                        "GitHub: polychroms/lightlab",
-                        "https://github.com/polychroms/lightlab",
-                    );
+                    ui.horizontal(|ui| {
+                        ui.hyperlink_to("▶ Video Tutorial", TUTORIAL_URL)
+                            .on_hover_text(TUTORIAL_URL);
+                        ui.separator();
+                        ui.hyperlink_to(
+                            "GitHub: polychroms/lightlab",
+                            "https://github.com/polychroms/lightlab",
+                        );
+                    });
                 });
             if !open {
                 self.show_about_modal = false;

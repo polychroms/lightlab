@@ -11,4 +11,4 @@ StartupNotify=true
 StartupWMClass=lightlab
 Categories=Science;Physics;
 Keywords=optics;light;lens;mirror;prism;refraction;raytracing;physics;sellmeier;fresnel;
-X-AppImage-Version=1.0.0
+X-AppImage-Version=1.1.0
