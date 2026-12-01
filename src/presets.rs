@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use crate::optics::elements::{
     Coating, ElementKind, GratingMode, LightSource, OpticalElement, PolarizationMode,
-    PolarizerKind, Scene, SimulationSettings, SourceKind, SpectrumMode,
+    PolarizerKind, Scene, SimulationSettings, SourceKind, SpectrumMode, Transform3D,
 };
 use crate::optics::material::Material;
 use crate::optics::{Vec2, LAMBDA_D};
@@ -85,6 +87,12 @@ pub const PRESETS: &[PresetInfo] = &[
         name: "12. Michelson Interferometer (Coherent Phasor)",
         summary: "50/50 beam splitter and dual mirrors recombining paths onto a detector with coherent phase interference.",
     },
+    PresetInfo {
+        id: "periscope_3d",
+        category: "3D Out-of-Plane Optics",
+        name: "13. 3D Optical Periscope & Elevated Asphere",
+        summary: "True 3D out-of-plane bench: 45° pitched mirrors lift a 532 nm beam +44 mm in Z into an elevated hyperbolic asphere.",
+    },
 ];
 
 /// Resolve preset by exact ID, 1-based index ("1".."12"), or case-insensitive substring.
@@ -118,6 +126,7 @@ pub fn build_preset(id: &str) -> Scene {
         "brewster_tir" => preset_brewster_tir(),
         "malus_isolator" => preset_malus_isolator(),
         "michelson_interferometer" => preset_michelson_interferometer(),
+        "periscope_3d" => preset_periscope_3d(),
         _ => preset_biconvex_aberration(),
     }
 }
@@ -176,6 +185,7 @@ fn preset_biconvex_aberration() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -230,6 +240,7 @@ fn preset_achromatic_doublet() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -299,6 +310,7 @@ fn preset_aspheric_collimator() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -338,6 +350,7 @@ fn preset_parabolic_mirror() -> Scene {
             },
         }],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -423,6 +436,7 @@ fn preset_cassegrain_telescope() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -506,6 +520,7 @@ fn preset_newtonian_telescope() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -555,6 +570,7 @@ fn preset_dispersive_prism() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -640,6 +656,7 @@ fn preset_brewster_tir() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -761,6 +778,7 @@ fn preset_malus_isolator() -> Scene {
             },
         ],
         next_id: 15,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -841,6 +859,7 @@ fn preset_keplerian_telescope() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -890,6 +909,7 @@ fn preset_grating_spectrometer() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
     }
 }
 
@@ -962,5 +982,103 @@ fn preset_michelson_interferometer() -> Scene {
             },
         ],
         next_id: 10,
+        transforms_3d: BTreeMap::new(),
+    }
+}
+
+fn preset_periscope_3d() -> Scene {
+    let n = Material::NLak9.refractive_index(532.0);
+    let f = 60.0;
+    let r2 = -(n - 1.0) * f;
+    let k2 = -(n * n);
+    let mut transforms_3d = BTreeMap::new();
+    transforms_3d.insert(1, Transform3D { z_mm: -18.0, pitch_deg: 0.0 });
+    transforms_3d.insert(2, Transform3D { z_mm: -18.0, pitch_deg: -45.0 });
+    transforms_3d.insert(3, Transform3D { z_mm: 26.0, pitch_deg: -45.0 });
+    transforms_3d.insert(4, Transform3D { z_mm: 26.0, pitch_deg: 0.0 });
+    transforms_3d.insert(5, Transform3D { z_mm: 26.0, pitch_deg: 0.0 });
+
+    Scene {
+        name: "3D Optical Periscope & Elevated Asphere".into(),
+        description: "True 3D out-of-plane bench: switch to 3D mode (key [3]) to see 45° pitched mirrors lift a 532 nm beam +44 mm in Z into an elevated hyperbolic lens!".into(),
+        settings: SimulationSettings {
+            trace_fresnel_ghosts: false,
+            ..Default::default()
+        },
+        sources: vec![LightSource {
+            id: 1,
+            name: "Lower 532nm Beam (z=-18)".into(),
+            enabled: true,
+            position: Vec2::new(-95.0, 0.0),
+            angle_deg: 0.0,
+            kind: SourceKind::Collimated {
+                beam_width: 16.0,
+                ray_count: 13,
+            },
+            spectrum: SpectrumMode::Monochromatic { lambda_nm: 532.0 },
+            polarization: PolarizationMode::Unpolarized,
+            power_mw: 10.0,
+        }],
+        elements: vec![
+            OpticalElement {
+                id: 2,
+                name: "Lower Periscope Mirror (-45° pitch)".into(),
+                enabled: true,
+                position: Vec2::new(-25.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Mirror {
+                    radius: 0.0,
+                    conic: 0.0,
+                    half_height: 18.0,
+                    reflectivity: 0.99,
+                    hole_half_height: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 3,
+                name: "Upper Periscope Mirror (-45° pitch)".into(),
+                enabled: true,
+                position: Vec2::new(-25.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Mirror {
+                    radius: 0.0,
+                    conic: 0.0,
+                    half_height: 18.0,
+                    reflectivity: 0.99,
+                    hole_half_height: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 4,
+                name: "Elevated N-LAK9 Asphere (z=+26)".into(),
+                enabled: true,
+                position: Vec2::new(35.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::ThickLens {
+                    r1: 0.0,
+                    k1: 0.0,
+                    r2,
+                    k2,
+                    thickness: 8.0,
+                    half_height: 20.0,
+                    material: Material::NLak9,
+                    coating: Coating::IdealAR,
+                    a4_front: 0.0,
+                    a6_front: 0.0,
+                    a4_back: 0.0,
+                    a6_back: 0.0,
+                },
+            },
+            OpticalElement {
+                id: 5,
+                name: "Elevated 3D Sensor (z=+26)".into(),
+                enabled: true,
+                position: Vec2::new(99.0, 0.0),
+                angle_deg: 0.0,
+                kind: ElementKind::Detector { half_height: 16.0 },
+            },
+        ],
+        next_id: 10,
+        transforms_3d,
     }
 }

@@ -14,8 +14,12 @@ use crate::optics::elements::{
 use crate::optics::material::{brewster_angle_rad, critical_angle_rad, Material};
 use crate::optics::optimizer::{optimize_scene, OptimizationKind};
 use crate::optics::tracer::trace_scene;
+use crate::optics::tracer3d::{
+    analyze_optics_3d, format_scientific_report_3d, trace_scene_3d, Trace3DConfig,
+};
 use crate::optics::{Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_E, LAMBDA_F, LAMBDA_G};
 use crate::presets::{build_preset, resolve_preset_id, PRESETS};
+use crate::render3d::{render_scene_3d_png, Camera3D, Render3DSettings};
 
 #[derive(Debug, Default)]
 pub struct CliConfig {
@@ -58,6 +62,8 @@ pub struct CliConfig {
     pub export_svg: Option<PathBuf>,
     pub export_png: Option<PathBuf>,
     pub image_size: (u32, u32),
+    pub mode_3d: bool,
+    pub cam_3d: Option<(f64, f64, Option<f64>)>,
 
     pub force_headless: bool,
     pub force_gui: bool,
@@ -68,9 +74,10 @@ pub enum CliOutcome {
     ExitSuccess,
     /// Launch interactive GUI initialized with the configured `Scene` and optional preset id.
     LaunchGui {
-        scene: Scene,
+        scene: Box<Scene>,
         preset_id: String,
         status_note: Option<String>,
+        start_3d: bool,
     },
 }
 
@@ -121,7 +128,9 @@ OPTIMIZATION, HEADLESS ANALYSIS & EXPORT:
     --export-report <file.txt>       Save scientific text report to file
     --export-csv <file.csv>          Export detector ray-hit telemetry table to CSV
     --export-svg <file.svg>          Render publication-grade vector SVG bench diagram
-    --export-png <file.png>          Render anti-aliased RGBA PNG bench diagram
+    --export-png <file.png>          Render anti-aliased RGBA PNG bench diagram (or real 3D raytrace with --3d)
+    --3d                             Enable real 3D skew-ray tracing & 3D physically-based raytraced rendering
+    --cam <yaw,pitch[,dist]>         Override 3D camera angles in degrees and optional distance (mm)
     --size <WxH>                     SVG/PNG dimensions [default: 1600x900]
     --headless                       Force headless execution (prints report if no export flags set)
     --gui                            Open GUI after applying CLI edits/exports
@@ -231,6 +240,34 @@ where
                 let v = next_val(&mut i, arg)?;
                 cfg.image_size = parse_image_size(&v)?;
             }
+            "--3d" => cfg.mode_3d = true,
+            "--cam" => {
+                let v = next_val(&mut i, arg)?;
+                let parts: Vec<&str> = v.split(',').collect();
+                if parts.len() < 2 || parts.len() > 3 {
+                    return Err(format!("Invalid --cam '{v}'. Expected 'yaw,pitch' or 'yaw,pitch,dist'."));
+                }
+                let yaw: f64 = parts[0]
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid --cam yaw '{}'", parts[0]))?;
+                let pitch: f64 = parts[1]
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid --cam pitch '{}'", parts[1]))?;
+                let dist = if parts.len() == 3 {
+                    Some(
+                        parts[2]
+                            .trim()
+                            .parse::<f64>()
+                            .map_err(|_| format!("Invalid --cam dist '{}'", parts[2]))?,
+                    )
+                } else {
+                    None
+                };
+                cfg.cam_3d = Some((yaw, pitch, dist));
+                cfg.mode_3d = true;
+            }
             "--headless" => cfg.force_headless = true,
             "--gui" => cfg.force_gui = true,
             other if !other.starts_with('-') && cfg.scene_path.is_none() => {
@@ -261,6 +298,7 @@ fn apply_kv_flag(cfg: &mut CliConfig, k: &str, v: &str) -> Result<(), String> {
             | "--autofocus"
             | "--headless"
             | "--gui"
+            | "--3d"
             | "--empty"
             | "--ghosts"
             | "--no-ghosts"
@@ -320,6 +358,12 @@ fn apply_kv_flag(cfg: &mut CliConfig, k: &str, v: &str) -> Result<(), String> {
     if parsed.image_size != (1600, 900) {
         cfg.image_size = parsed.image_size;
     }
+    if parsed.mode_3d {
+        cfg.mode_3d = true;
+    }
+    if parsed.cam_3d.is_some() {
+        cfg.cam_3d = parsed.cam_3d;
+    }
     Ok(())
 }
 
@@ -365,6 +409,7 @@ pub fn execute_cli(cfg: CliConfig) -> Result<CliOutcome, String> {
             sources: Vec::new(),
             elements: Vec::new(),
             next_id: 1,
+            transforms_3d: Default::default(),
         }
     } else if let Some(ref path) = cfg.scene_path {
         let raw = fs::read_to_string(path)
@@ -423,55 +468,100 @@ pub fn execute_cli(cfg: CliConfig) -> Result<CliOutcome, String> {
             }
         }
 
-        if let Some(ref p) = cfg.export_report {
-            let rep = format_scientific_report(&scene, &analysis);
-            fs::write(p, rep).map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
-        }
-        if let Some(ref p) = cfg.export_csv {
-            let csv = export_detector_csv(&trace);
-            fs::write(p, csv).map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
-        }
-        if let Some(ref p) = cfg.export_svg {
-            let svg = render_scene_svg(
-                &scene,
-                &trace,
-                &analysis,
-                cfg.image_size.0,
-                cfg.image_size.1,
-            );
-            fs::write(p, svg).map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
-        }
-        if let Some(ref p) = cfg.export_png {
-            let png = render_scene_png(
-                &scene,
-                &trace,
-                &analysis,
-                cfg.image_size.0,
-                cfg.image_size.1,
-            )?;
-            fs::write(p, png).map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
-        }
+        if cfg.mode_3d {
+            let trace3d = trace_scene_3d(&scene, Trace3DConfig::default());
+            let analysis3d = analyze_optics_3d(&scene, &trace3d);
 
-        if cfg.print_json {
-            let j = serde_json::to_string_pretty(&analysis)
-                .map_err(|e| format!("JSON serialization error: {e}"))?;
-            println!("{j}");
-        } else if cfg.print_report || (cfg.force_headless && !has_headless_outputs) {
-            print!("{}", format_scientific_report(&scene, &analysis));
+            if let Some(ref p) = cfg.export_report {
+                let rep = format_scientific_report_3d(&scene, &analysis3d);
+                fs::write(p, rep)
+                    .map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
+            }
+            if let Some(ref p) = cfg.export_png {
+                let mut cam = Camera3D::default();
+                cam.fit_scene(&scene);
+                if let Some((yaw, pitch, dist)) = cfg.cam_3d {
+                    cam.yaw_rad = yaw.to_radians();
+                    cam.pitch_rad = pitch.to_radians().clamp(-1.52, 1.54);
+                    if let Some(d) = dist {
+                        cam.distance = d.clamp(35.0, 2600.0);
+                    }
+                }
+                let png = render_scene_3d_png(
+                    &scene,
+                    &trace3d,
+                    &cam,
+                    &Render3DSettings::default(),
+                    cfg.image_size.0,
+                    cfg.image_size.1,
+                )?;
+                fs::write(p, png)
+                    .map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
+            }
+            if cfg.print_json {
+                let j = serde_json::to_string_pretty(&analysis3d)
+                    .map_err(|e| format!("JSON serialization error: {e}"))?;
+                println!("{j}");
+            } else if cfg.print_report || (cfg.force_headless && !has_headless_outputs) {
+                print!("{}", format_scientific_report_3d(&scene, &analysis3d));
+            }
+        } else {
+            if let Some(ref p) = cfg.export_report {
+                let rep = format_scientific_report(&scene, &analysis);
+                fs::write(p, rep)
+                    .map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
+            }
+            if let Some(ref p) = cfg.export_csv {
+                let csv = export_detector_csv(&trace);
+                fs::write(p, csv)
+                    .map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
+            }
+            if let Some(ref p) = cfg.export_svg {
+                let svg = render_scene_svg(
+                    &scene,
+                    &trace,
+                    &analysis,
+                    cfg.image_size.0,
+                    cfg.image_size.1,
+                );
+                fs::write(p, svg)
+                    .map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
+            }
+            if let Some(ref p) = cfg.export_png {
+                let png = render_scene_png(
+                    &scene,
+                    &trace,
+                    &analysis,
+                    cfg.image_size.0,
+                    cfg.image_size.1,
+                )?;
+                fs::write(p, png)
+                    .map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
+            }
+
+            if cfg.print_json {
+                let j = serde_json::to_string_pretty(&analysis)
+                    .map_err(|e| format!("JSON serialization error: {e}"))?;
+                println!("{j}");
+            } else if cfg.print_report || (cfg.force_headless && !has_headless_outputs) {
+                print!("{}", format_scientific_report(&scene, &analysis));
+            }
         }
     }
 
     if run_headless {
         Ok(CliOutcome::ExitSuccess)
     } else {
+        let start_3d = cfg.mode_3d || scene.has_3d_offsets();
         Ok(CliOutcome::LaunchGui {
-            scene,
+            scene: Box::new(scene),
             preset_id,
             status_note: if notes.is_empty() {
                 None
             } else {
                 Some(notes.join(" | "))
             },
+            start_3d,
         })
     }
 }

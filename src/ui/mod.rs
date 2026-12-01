@@ -1,6 +1,7 @@
 pub mod canvas;
 pub mod plots;
 pub mod theme;
+pub mod viewport3d;
 
 use std::fs;
 
@@ -21,23 +22,34 @@ use crate::optics::material::{brewster_angle_rad, critical_angle_rad, Material};
 use crate::optics::optimizer::{optimize_scene, OptimizationKind};
 use crate::optics::paraxial::element_paraxial;
 use crate::optics::tracer::{trace_scene, TraceResult};
+use crate::optics::tracer3d::{
+    analyze_optics_3d, format_scientific_report_3d, trace_scene_3d, Analysis3D, TraceResult3D,
+};
 use crate::optics::{Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_F};
 use crate::presets::{build_preset, PRESETS};
+use crate::render3d::{render_scene_3d_png, RaytraceWorld3D};
 use crate::ui::canvas::{
     draw_optical_canvas, get_item_position, set_item_angle, set_item_position, BenchTool,
     CanvasInteraction, CanvasView, SelectedItem,
 };
 use crate::ui::plots::{
     draw_detector_irradiance, draw_dispersion_plot, draw_fresnel_plot, draw_opd_plot,
-    draw_ray_fan_plot,
+    draw_ray_fan_plot, draw_spot_diagram_3d,
 };
 use crate::ui::theme::{
     configure_obsidian_theme, keycap_badge, pill_badge, studio_card, ACCENT_AMBER, ACCENT_CYAN,
     ACCENT_EMERALD, ACCENT_ROSE, ACCENT_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::ui::viewport3d::{draw_viewport_3d, Viewport3DState};
 
 const MAX_UNDO_HISTORY: usize = 64;
 const TUTORIAL_URL: &str = "https://youtu.be/pj4tZ_srBxA";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Mode2D,
+    Mode3D,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnalysisTab {
@@ -50,8 +62,15 @@ enum AnalysisTab {
 pub struct LightLabApp {
     scene: Scene,
     active_preset_id: String,
+    view_mode: ViewMode,
     trace: TraceResult,
     analysis: OpticalAnalysis,
+    trace3d: TraceResult3D,
+    analysis3d: Analysis3D,
+    world3d: Option<RaytraceWorld3D>,
+    viewport3d: Viewport3DState,
+    dirty_3d: bool,
+    scene_rev: u64,
     view: CanvasView,
     selected: Option<SelectedItem>,
     interaction: CanvasInteraction,
@@ -73,16 +92,16 @@ pub struct LightLabApp {
 impl LightLabApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        initial_scene: Option<(Scene, String, Option<String>)>,
+        initial_scene: Option<(Scene, String, Option<String>, bool)>,
     ) -> Self {
         configure_obsidian_theme(&cc.egui_ctx);
         let logo_tex = load_logo_texture(&cc.egui_ctx);
 
-        let (scene, preset_id, status_msg) = match initial_scene {
-            Some((sc, pid, note)) => (sc, pid, note),
+        let (scene, preset_id, status_msg, start_3d) = match initial_scene {
+            Some((sc, pid, note, is_3d)) => (sc, pid, note, is_3d),
             None => {
                 let pid = PRESETS[0].id.to_string();
-                (build_preset(&pid), pid, None)
+                (build_preset(&pid), pid, None, false)
             }
         };
 
@@ -96,8 +115,19 @@ impl LightLabApp {
         Self {
             scene,
             active_preset_id: preset_id,
+            view_mode: if start_3d {
+                ViewMode::Mode3D
+            } else {
+                ViewMode::Mode2D
+            },
             trace,
             analysis,
+            trace3d: TraceResult3D::default(),
+            analysis3d: Analysis3D::default(),
+            world3d: None,
+            viewport3d: Viewport3DState::default(),
+            dirty_3d: true,
+            scene_rev: 1,
             view: CanvasView::default(),
             selected,
             interaction: CanvasInteraction::default(),
@@ -147,6 +177,15 @@ impl LightLabApp {
         self.trace = trace_scene(&self.scene);
         self.analysis = analyze_optics(&self.scene, &self.trace);
         self.dirty = false;
+        self.dirty_3d = true;
+    }
+
+    fn recompute_3d(&mut self) {
+        self.trace3d = trace_scene_3d(&self.scene, self.viewport3d.trace_cfg);
+        self.analysis3d = analyze_optics_3d(&self.scene, &self.trace3d);
+        self.world3d = Some(RaytraceWorld3D::build(&self.scene, &self.trace3d));
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+        self.dirty_3d = false;
     }
 
     fn load_preset(&mut self, id: &str) {
@@ -159,8 +198,12 @@ impl LightLabApp {
             .first()
             .map(|e| SelectedItem::Element(e.id));
         self.view.ruler_pts = None;
+        if self.scene.has_3d_offsets() {
+            self.view_mode = ViewMode::Mode3D;
+        }
         self.recompute();
         self.needs_fit = true;
+        self.viewport3d.needs_fit = true;
         self.status_msg = None;
     }
 
@@ -211,6 +254,8 @@ impl LightLabApp {
                     copy.name = format!("{} Copy", copy.name);
                     copy.position = copy.position + Vec2::new(10.0, -12.0);
                     self.scene.sources.push(copy);
+                    let t3 = self.scene.transform_3d(id);
+                    self.scene.set_transform_3d(new_id, t3);
                     self.selected = Some(SelectedItem::Source(new_id));
                     self.dirty = true;
                 }
@@ -222,6 +267,8 @@ impl LightLabApp {
                     copy.name = format!("{} Copy", copy.name);
                     copy.position = copy.position + Vec2::new(15.0, -12.0);
                     self.scene.elements.push(copy);
+                    let t3 = self.scene.transform_3d(id);
+                    self.scene.set_transform_3d(new_id, t3);
                     self.selected = Some(SelectedItem::Element(new_id));
                     self.dirty = true;
                 }
@@ -233,8 +280,14 @@ impl LightLabApp {
         let Some(sel) = self.selected else { return };
         self.push_undo();
         match sel {
-            SelectedItem::Source(id) => self.scene.sources.retain(|s| s.id != id),
-            SelectedItem::Element(id) => self.scene.elements.retain(|e| e.id != id),
+            SelectedItem::Source(id) => {
+                self.scene.sources.retain(|s| s.id != id);
+                self.scene.transforms_3d.remove(&id);
+            }
+            SelectedItem::Element(id) => {
+                self.scene.elements.retain(|e| e.id != id);
+                self.scene.transforms_3d.remove(&id);
+            }
         }
         self.selected = None;
         self.dirty = true;
@@ -289,6 +342,12 @@ impl LightLabApp {
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                 do_del = true;
             }
+            if i.key_pressed(Key::Num3) {
+                self.view_mode = match self.view_mode {
+                    ViewMode::Mode2D => ViewMode::Mode3D,
+                    ViewMode::Mode3D => ViewMode::Mode2D,
+                };
+            }
             if i.key_pressed(Key::Q) {
                 self.view.tool = BenchTool::SelectMove;
             }
@@ -297,6 +356,7 @@ impl LightLabApp {
             }
             if i.key_pressed(Key::F) || i.key_pressed(Key::Home) {
                 self.needs_fit = true;
+                self.viewport3d.needs_fit = true;
             }
             if i.key_pressed(Key::G) {
                 self.view.show_grid = !self.view.show_grid;
@@ -423,6 +483,13 @@ impl eframe::App for LightLabApp {
                     );
                     ui.separator();
 
+                    // 2D / 3D Real Raytracing Mode Switcher
+                    ui.selectable_value(&mut self.view_mode, ViewMode::Mode2D, "2D Bench")
+                        .on_hover_text("2D analytical optical bench [3]");
+                    ui.selectable_value(&mut self.view_mode, ViewMode::Mode3D, "✦ 3D Raytrace")
+                        .on_hover_text("Real 3D skew-ray tracing + per-pixel Fresnel glass & mirror raytracer [3]");
+                    ui.separator();
+
                     // Categorized Preset Selector
                     let current_label = PRESETS
                         .iter()
@@ -432,7 +499,7 @@ impl eframe::App for LightLabApp {
 
                     egui::ComboBox::from_id_salt("preset_selector")
                         .selected_text(current_label)
-                        .width(275.0)
+                        .width(235.0)
                         .show_ui(ui, |ui| {
                             let mut last_cat = "";
                             for p in PRESETS {
@@ -478,17 +545,22 @@ impl eframe::App for LightLabApp {
 
                     ui.separator();
 
-                    // Tool Mode Switcher
-                    ui.selectable_value(&mut self.view.tool, BenchTool::SelectMove, "⌖ Select (Q)")
+                    // Tool Mode Switcher (2D bench tools)
+                    if self.view_mode == ViewMode::Mode2D {
+                        ui.selectable_value(
+                            &mut self.view.tool,
+                            BenchTool::SelectMove,
+                            "⌖ Select (Q)",
+                        )
                         .on_hover_text("Select, move & rotate components [Q]");
-                    ui.selectable_value(
-                        &mut self.view.tool,
-                        BenchTool::RulerProtractor,
-                        "📏 Measure (M)",
-                    )
-                    .on_hover_text("Drag to measure distance & angle on bench [M]");
-
-                    ui.separator();
+                        ui.selectable_value(
+                            &mut self.view.tool,
+                            BenchTool::RulerProtractor,
+                            "📏 Measure (M)",
+                        )
+                        .on_hover_text("Drag to measure distance & angle on bench [M]");
+                        ui.separator();
+                    }
 
                     // Optical Optimization & Actions
                     if ui
@@ -558,22 +630,41 @@ impl eframe::App for LightLabApp {
                         .unwrap_or(&self.scene.description);
                     ui.label(RichText::new(msg).size(11.0).color(TEXT_SECONDARY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let trunc = if self.analysis.truncated {
-                            " [CAPPED]"
-                        } else {
-                            ""
+                        let summary = match self.view_mode {
+                            ViewMode::Mode2D => {
+                                let trunc = if self.analysis.truncated {
+                                    " [CAPPED]"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "Segs: {}{} · Ambient: {} · Zoom: {:.2} px/mm",
+                                    self.analysis.segment_count,
+                                    trunc,
+                                    self.scene.settings.ambient.name(),
+                                    self.view.px_per_mm
+                                )
+                            }
+                            ViewMode::Mode3D => {
+                                let trunc = if self.analysis3d.truncated {
+                                    " [CAPPED]"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "3D Segs: {}{} · Ambient: {} · Cam Dist: {:.0} mm",
+                                    self.analysis3d.segment_count,
+                                    trunc,
+                                    self.scene.settings.ambient.name(),
+                                    self.viewport3d.camera.distance
+                                )
+                            }
                         };
                         ui.label(
-                            RichText::new(format!(
-                                "Segs: {}{} · Ambient: {} · Zoom: {:.2} px/mm",
-                                self.analysis.segment_count,
-                                trunc,
-                                self.scene.settings.ambient.name(),
-                                self.view.px_per_mm
-                            ))
-                            .monospace()
-                            .size(10.5)
-                            .color(TEXT_MUTED),
+                            RichText::new(summary)
+                                .monospace()
+                                .size(10.5)
+                                .color(TEXT_MUTED),
                         );
                     });
                 });
@@ -599,37 +690,59 @@ impl eframe::App for LightLabApp {
                 self.ui_right_panel(ui);
             });
 
-        // Central Interactive Bench
+        // Central Interactive Bench (2D Canvas or Real 3D Raytraced Studio Viewport)
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                if self.needs_fit {
-                    let rect = ui.max_rect();
-                    self.view.fit_scene(&self.scene, &self.analysis, rect);
-                    self.needs_fit = false;
-                }
-                let snapshot_before = self.scene.clone();
-                let out = draw_optical_canvas(
-                    ui,
-                    &mut self.scene,
-                    &self.trace,
-                    &self.analysis,
-                    &mut self.view,
-                    &mut self.selected,
-                    &mut self.interaction,
-                );
-                if out.push_undo_before_drag {
-                    if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-                        self.undo_stack.remove(0);
+            .show(ctx, |ui| match self.view_mode {
+                ViewMode::Mode2D => {
+                    if self.needs_fit {
+                        let rect = ui.max_rect();
+                        self.view.fit_scene(&self.scene, &self.analysis, rect);
+                        self.needs_fit = false;
                     }
-                    self.undo_stack.push(snapshot_before);
-                    self.redo_stack.clear();
+                    let snapshot_before = self.scene.clone();
+                    let out = draw_optical_canvas(
+                        ui,
+                        &mut self.scene,
+                        &self.trace,
+                        &self.analysis,
+                        &mut self.view,
+                        &mut self.selected,
+                        &mut self.interaction,
+                    );
+                    if out.push_undo_before_drag {
+                        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+                            self.undo_stack.remove(0);
+                        }
+                        self.undo_stack.push(snapshot_before);
+                        self.redo_stack.clear();
+                    }
+                    if out.fit_requested {
+                        self.needs_fit = true;
+                    }
+                    if out.mutated {
+                        self.dirty = true;
+                    }
                 }
-                if out.fit_requested {
-                    self.needs_fit = true;
-                }
-                if out.mutated {
-                    self.dirty = true;
+                ViewMode::Mode3D => {
+                    if self.dirty_3d || self.world3d.is_none() {
+                        self.recompute_3d();
+                    }
+                    if let Some(world3d) = self.world3d.as_ref() {
+                        let out = draw_viewport_3d(
+                            ui,
+                            &self.scene,
+                            &self.trace3d,
+                            &self.analysis3d,
+                            world3d,
+                            self.scene_rev,
+                            &mut self.viewport3d,
+                            &mut self.selected,
+                        );
+                        if out.trace_cfg_changed {
+                            self.dirty_3d = true;
+                        }
+                    }
                 }
             });
 
@@ -928,6 +1041,8 @@ impl LightLabApp {
             });
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
+                keycap_badge(ui, "3");
+                ui.label(RichText::new("2D/3D").size(10.5).color(TEXT_MUTED));
                 keycap_badge(ui, "Q/M");
                 ui.label(RichText::new("Tools").size(10.5).color(TEXT_MUTED));
                 keycap_badge(ui, "Arrows");
@@ -988,6 +1103,10 @@ impl LightLabApp {
 
     fn ui_source_inspector(&mut self, ui: &mut egui::Ui, id: u64) {
         let mut changed = false;
+        let mut t3 = self.scene.transform_3d(id);
+        let mut t3_changed = false;
+        let show_3d_fields = self.view_mode == ViewMode::Mode3D || !t3.is_zero();
+
         studio_card(ui, "LIGHT SOURCE INSPECTOR", ACCENT_AMBER, |ui| {
             let Some(src) = self.scene.sources.iter_mut().find(|s| s.id == id) else {
                 return;
@@ -1007,6 +1126,27 @@ impl LightLabApp {
                     .add(egui::DragValue::new(&mut src.position.y).speed(0.5))
                     .changed();
             });
+            if show_3d_fields {
+                ui.horizontal(|ui| {
+                    ui.label("z (3D mm):");
+                    t3_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut t3.z_mm)
+                                .speed(0.5)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                    ui.label("Pitch (°):");
+                    t3_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut t3.pitch_deg)
+                                .range(-89.0..=89.0)
+                                .speed(0.25)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("Angle (°):");
                 changed |= ui
@@ -1171,6 +1311,10 @@ impl LightLabApp {
             }
         });
 
+        if t3_changed {
+            self.scene.set_transform_3d(id, t3);
+            changed = true;
+        }
         if changed {
             self.dirty = true;
         }
@@ -1181,6 +1325,9 @@ impl LightLabApp {
         let primary_lam = self.analysis.primary_lambda_nm;
         let mut changed = false;
         let mut opt_action: Option<OptimizationKind> = None;
+        let mut t3 = self.scene.transform_3d(id);
+        let mut t3_changed = false;
+        let show_3d_fields = self.view_mode == ViewMode::Mode3D || !t3.is_zero();
 
         studio_card(ui, "OPTICAL ELEMENT INSPECTOR", ACCENT_CYAN, |ui| {
             let Some(el) = self.scene.elements.iter_mut().find(|e| e.id == id) else {
@@ -1209,6 +1356,33 @@ impl LightLabApp {
                     )
                     .changed();
             });
+            if show_3d_fields {
+                ui.horizontal(|ui| {
+                    ui.label("z (3D mm):");
+                    t3_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut t3.z_mm)
+                                .speed(0.5)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                    ui.label("Pitch (°):");
+                    t3_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut t3.pitch_deg)
+                                .range(-89.0..=89.0)
+                                .speed(0.25)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                    for (lbl, p) in [("0°", 0.0), ("-45°", -45.0), ("45°", 45.0)] {
+                        if ui.small_button(lbl).clicked() {
+                            t3.pitch_deg = p;
+                            t3_changed = true;
+                        }
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("Rotation (°):");
                 changed |= ui
@@ -1614,6 +1788,10 @@ impl LightLabApp {
             draw_element_specs_inline(ui, &el_snapshot, ambient, primary_lam);
         });
 
+        if t3_changed {
+            self.scene.set_transform_3d(id, t3);
+            changed = true;
+        }
         if changed {
             self.dirty = true;
         }
@@ -1847,6 +2025,51 @@ impl LightLabApp {
     }
 
     fn ui_detector_tab(&self, ui: &mut egui::Ui) {
+        if self.view_mode == ViewMode::Mode3D {
+            if let Some(det3) = &self.analysis3d.detector {
+                studio_card(
+                    ui,
+                    &format!("3D SKEW-RAY SENSOR — {}", det3.detector_name),
+                    ACCENT_CYAN,
+                    |ui| {
+                        egui::Grid::new("det3d_kv")
+                            .num_columns(2)
+                            .spacing([12.0, 3.0])
+                            .show(ui, |ui| {
+                                kv_row(ui, "3D Ray Hits", &format!("{}", det3.hit_count));
+                                kv_row(
+                                    ui,
+                                    "3D Power / Throughput",
+                                    &format!(
+                                        "{:.4} mW ({:.2}%)",
+                                        det3.total_power_mw, det3.throughput_pct
+                                    ),
+                                );
+                                kv_row(
+                                    ui,
+                                    "Centroid (y, z)",
+                                    &format!(
+                                        "({:+.4}, {:+.4}) mm",
+                                        det3.centroid_y_mm, det3.centroid_z_mm
+                                    ),
+                                );
+                                kv_row(
+                                    ui,
+                                    "3D RMS / GEO Spot",
+                                    &format!(
+                                        "{:.2} / {:.2} μm",
+                                        det3.rms_spot_radius_um, det3.geo_spot_radius_um
+                                    ),
+                                );
+                                kv_row(ui, "3D OPL Spread", &format!("{:.3} μm", det3.opl_spread_um));
+                            });
+                    },
+                );
+                draw_spot_diagram_3d(ui, det3);
+                ui.add_space(6.0);
+            }
+        }
+
         let Some(det) = &self.analysis.detector else {
             studio_card(ui, "DETECTOR TELEMETRY", ACCENT_EMERALD, |ui| {
                 ui.label(
@@ -1941,6 +2164,7 @@ impl LightLabApp {
                     ui.label("• Exact Sellmeier / Ciddor dispersion & group index n_g(λ)");
                     ui.label("• Double-precision (f64) conics, even aspheres, Cassegrain mirrors & doublets");
                     ui.label("• Full 4×4 Mueller-Stokes polarization (Malus, Brewster, TIR rhomb, λ/4, λ/2)");
+                    ui.label("• Real 3D Skew-Ray Tracer & Per-Pixel Physically-Based 3D Raytraced Viewport");
                     ui.label("• Cascaded ABCD paraxial solver, Wavefront OPD, Strehl & Coherent Phasor Interferometry");
                     ui.label("• Built-in Coddington Bending & Aspheric Optimizer + Full Headless CLI");
                     ui.add_space(4.0);
@@ -2002,17 +2226,36 @@ impl LightLabApp {
                                 Err(e) => format!("SVG save error: {e}"),
                             });
                         }
-                        if ui.button("💾 Save Raster .PNG").clicked() {
+                        let png_label = if self.view_mode == ViewMode::Mode3D {
+                            "💾 Save 3D Raytraced .PNG"
+                        } else {
+                            "💾 Save Raster .PNG"
+                        };
+                        if ui.button(png_label).clicked() {
                             let path = format!("{}.png", self.export_path_stem);
-                            self.status_msg = Some(
-                                match render_scene_png(
+                            let res = if self.view_mode == ViewMode::Mode3D {
+                                if self.dirty_3d || self.world3d.is_none() {
+                                    self.recompute_3d();
+                                }
+                                render_scene_3d_png(
+                                    &self.scene,
+                                    &self.trace3d,
+                                    &self.viewport3d.camera,
+                                    &self.viewport3d.render_settings,
+                                    self.export_size[0],
+                                    self.export_size[1],
+                                )
+                            } else {
+                                render_scene_png(
                                     &self.scene,
                                     &self.trace,
                                     &self.analysis,
                                     self.export_size[0],
                                     self.export_size[1],
                                 )
-                                .and_then(|b| fs::write(&path, b).map_err(|e| e.to_string()))
+                            };
+                            self.status_msg = Some(
+                                match res.and_then(|b| fs::write(&path, b).map_err(|e| e.to_string()))
                                 {
                                     Ok(()) => format!("Saved PNG render to '{path}'"),
                                     Err(e) => format!("PNG save error: {e}"),
@@ -2029,7 +2272,11 @@ impl LightLabApp {
                         }
                         if ui.button("💾 Save Report .TXT").clicked() {
                             let path = format!("{}_report.txt", self.export_path_stem);
-                            let rep = format_scientific_report(&self.scene, &self.analysis);
+                            let rep = if self.view_mode == ViewMode::Mode3D {
+                                format_scientific_report_3d(&self.scene, &self.analysis3d)
+                            } else {
+                                format_scientific_report(&self.scene, &self.analysis)
+                            };
                             self.status_msg = Some(match fs::write(&path, rep) {
                                 Ok(()) => format!("Saved scientific report to '{path}'"),
                                 Err(e) => format!("Report save error: {e}"),

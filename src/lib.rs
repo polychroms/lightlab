@@ -2,6 +2,7 @@ pub mod cli;
 pub mod export;
 pub mod optics;
 pub mod presets;
+pub mod render3d;
 pub mod ui;
 
 #[cfg(test)]
@@ -244,6 +245,7 @@ mod tests {
                 },
             }],
             next_id: 5,
+            transforms_3d: Default::default(),
         };
 
         let trace = trace_scene(&scene);
@@ -291,6 +293,7 @@ mod tests {
                 },
             }],
             next_id: 5,
+            transforms_3d: Default::default(),
         };
 
         let trace = trace_scene(&scene);
@@ -402,5 +405,61 @@ mod tests {
         // Verify --list-presets exits cleanly
         let list_cfg = parse_args(["--list-presets"]).unwrap();
         assert!(matches!(execute_cli(list_cfg), Ok(CliOutcome::ExitSuccess)));
+    }
+
+    #[test]
+    fn real_3d_skew_rays_parabolic_cassegrain_periscope_and_raytraced_png() {
+        use crate::optics::tracer3d::{analyze_optics_3d, trace_scene_3d, Trace3DConfig};
+        use crate::render3d::{render_scene_3d_png, Camera3D, Render3DSettings};
+
+        // 1. 3D Circular Parabolic Mirror (37-ray 3D hex pupil -> exact 3D point (-20, 0, 0), Strehl = 1.0)
+        let para = build_preset("parabolic_mirror");
+        let tr_p = trace_scene_3d(&para, Trace3DConfig::default());
+        let an_p = analyze_optics_3d(&para, &tr_p);
+        let fp = an_p.focus.expect("3D parabolic focus");
+        assert_eq!(fp.ray_count, 37);
+        assert!((fp.best_focus_pos.x - (-20.0)).abs() < 1e-8);
+        assert!(fp.best_focus_pos.y.abs() < 1e-8);
+        assert!(fp.best_focus_pos.z.abs() < 1e-8);
+        assert!(fp.rms_spot_radius_um < 1e-5);
+        assert!((fp.strehl_ratio.unwrap() - 1.0).abs() < 1e-6);
+
+        // 2. 3D Cassegrain Telescope: 3D circular beams bounce off parabolic primary -> hyperbolic secondary -> through central bore!
+        let cass = build_preset("cassegrain_telescope");
+        let tr_c = trace_scene_3d(&cass, Trace3DConfig::default());
+        let an_c = analyze_optics_3d(&cass, &tr_c);
+        let dc = an_c.detector.expect("3D cassegrain detector");
+        assert!(dc.hit_count >= 50, "expected >=50 3D skew rays through central bore, got {}", dc.hit_count);
+        assert!(dc.rms_spot_radius_um < 1e-4, "Cassegrain 3D RMS must be ~0, got {}", dc.rms_spot_radius_um);
+
+        // 3. 3D Out-of-Plane Periscope & Elevated Hyperbolic Asphere (z = -18 -> +26 mm!)
+        let peri = build_preset("periscope_3d");
+        let tr_3d = trace_scene_3d(&peri, Trace3DConfig::default());
+        let an_3d = analyze_optics_3d(&peri, &tr_3d);
+        let d3 = an_3d.detector.expect("3D periscope detector");
+        assert_eq!(d3.hit_count, 37);
+        assert!(
+            d3.rms_spot_radius_um < 1e-4,
+            "Elevated hyperbolic asphere after 3D periscope must focus to 0 um, got {}",
+            d3.rms_spot_radius_um
+        );
+        let f3 = an_3d.focus.expect("3D periscope focus");
+        assert!((f3.best_focus_pos.x - 99.0).abs() < 1e-4);
+        assert!((f3.best_focus_pos.z - 26.0).abs() < 1e-4);
+
+        // 4. Real per-pixel 3D raytraced PNG render (glass refraction, mirror reflection, volumetric beams)
+        let mut cam = Camera3D::default();
+        cam.fit_scene(&peri);
+        let png = render_scene_3d_png(
+            &peri,
+            &tr_3d,
+            &cam,
+            &Render3DSettings::default(),
+            320,
+            180,
+        )
+        .expect("3D raytraced PNG");
+        assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        assert!(png.len() > 2_000);
     }
 }

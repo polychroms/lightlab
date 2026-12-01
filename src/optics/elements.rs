@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::optics::material::Material;
-use crate::optics::{Stokes, Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_E, LAMBDA_F, LAMBDA_G};
+use crate::optics::{Stokes, Vec2, Vec3, LAMBDA_C, LAMBDA_D, LAMBDA_E, LAMBDA_F, LAMBDA_G};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PolarizationMode {
@@ -311,6 +313,67 @@ impl Default for SimulationSettings {
     }
 }
 
+/// Optional out-of-plane 3D elevation (z_mm) and pitch tilt (pitch_deg) for any source or element.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Transform3D {
+    pub z_mm: f64,
+    pub pitch_deg: f64,
+}
+
+impl Transform3D {
+    #[inline]
+    pub fn is_zero(self) -> bool {
+        self.z_mm.abs() < 1e-9 && self.pitch_deg.abs() < 1e-9
+    }
+}
+
+/// Right-handed 3D local frame for an optical element or light source.
+/// Local +x is the optical axis, +y is bench transverse, +z is vertical up (when pitch = 0).
+#[derive(Debug, Clone, Copy)]
+pub struct Frame3D {
+    pub origin: Vec3,
+    pub ex: Vec3,
+    pub ey: Vec3,
+    pub ez: Vec3,
+}
+
+impl Frame3D {
+    pub fn from_pose(xy: Vec2, yaw_deg: f64, t3: Transform3D) -> Self {
+        let (sy, cy) = yaw_deg.to_radians().sin_cos();
+        let (sp, cp) = t3.pitch_deg.to_radians().sin_cos();
+        let ex = Vec3::new(cy * cp, sy * cp, sp);
+        let ey = Vec3::new(-sy, cy, 0.0);
+        let ez = Vec3::new(-cy * sp, -sy * sp, cp);
+        Self {
+            origin: Vec3::new(xy.x, xy.y, t3.z_mm),
+            ex,
+            ey,
+            ez,
+        }
+    }
+
+    #[inline]
+    pub fn world_to_local(&self, p: Vec3) -> Vec3 {
+        let d = p - self.origin;
+        Vec3::new(d.dot(self.ex), d.dot(self.ey), d.dot(self.ez))
+    }
+
+    #[inline]
+    pub fn local_to_world(&self, p: Vec3) -> Vec3 {
+        self.origin + self.ex * p.x + self.ey * p.y + self.ez * p.z
+    }
+
+    #[inline]
+    pub fn dir_world_to_local(&self, d: Vec3) -> Vec3 {
+        Vec3::new(d.dot(self.ex), d.dot(self.ey), d.dot(self.ez))
+    }
+
+    #[inline]
+    pub fn dir_local_to_world(&self, d: Vec3) -> Vec3 {
+        self.ex * d.x + self.ey * d.y + self.ez * d.z
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scene {
     pub name: String,
@@ -319,6 +382,8 @@ pub struct Scene {
     pub sources: Vec<LightSource>,
     pub elements: Vec<OpticalElement>,
     pub next_id: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transforms_3d: BTreeMap<u64, Transform3D>,
 }
 
 impl Scene {
@@ -326,5 +391,29 @@ impl Scene {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    pub fn transform_3d(&self, id: u64) -> Transform3D {
+        self.transforms_3d.get(&id).copied().unwrap_or_default()
+    }
+
+    pub fn set_transform_3d(&mut self, id: u64, t: Transform3D) {
+        if t.is_zero() {
+            self.transforms_3d.remove(&id);
+        } else {
+            self.transforms_3d.insert(id, t);
+        }
+    }
+
+    pub fn has_3d_offsets(&self) -> bool {
+        !self.transforms_3d.is_empty()
+    }
+
+    pub fn source_frame_3d(&self, src: &LightSource) -> Frame3D {
+        Frame3D::from_pose(src.position, src.angle_deg, self.transform_3d(src.id))
+    }
+
+    pub fn element_frame_3d(&self, el: &OpticalElement) -> Frame3D {
+        Frame3D::from_pose(el.position, el.angle_deg, self.transform_3d(el.id))
     }
 }

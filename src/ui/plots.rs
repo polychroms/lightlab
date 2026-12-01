@@ -4,6 +4,7 @@ use crate::optics::analysis::{DetectorMetrics, FanSample};
 use crate::optics::material::{
     brewster_angle_rad, critical_angle_rad, fresnel_reflectance, Material,
 };
+use crate::optics::tracer3d::DetectorMetrics3D;
 use crate::optics::{wavelength_to_rgb, LAMBDA_C, LAMBDA_D, LAMBDA_F};
 use crate::ui::theme::{
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, BG_CANVAS, BORDER_HAIRLINE,
@@ -501,4 +502,91 @@ fn distinct_wavelengths(samples: &[FanSample]) -> Vec<f64> {
         }
     }
     out
+}
+
+/// Draw 2D (y, z) Spot Diagram from real 3D skew-ray detector hits, with RMS spot circle.
+pub fn draw_spot_diagram_3d(ui: &mut egui::Ui, det: &DetectorMetrics3D) {
+    let (painter, plot) = alloc_plot_box(
+        ui,
+        162.0,
+        "3D Sensor Spot Diagram — (Δy, Δz) around centroid",
+    );
+
+    if det.spot_hits.is_empty() {
+        painter.text(
+            plot.center(),
+            egui::Align2::CENTER_CENTER,
+            "No 3D rays hitting detector",
+            egui::FontId::proportional(11.0),
+            TEXT_MUTED,
+        );
+        return;
+    }
+
+    let side = plot.width().min(plot.height());
+    let sq = Rect::from_center_size(plot.center(), EguiVec2::splat(side));
+    painter.rect_stroke(
+        sq,
+        CornerRadius::same(4),
+        Stroke::new(0.8_f32, BORDER_HAIRLINE),
+        StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(sq.min.x, sq.center().y),
+            Pos2::new(sq.max.x, sq.center().y),
+        ],
+        Stroke::new(0.7_f32, BORDER_HAIRLINE),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(sq.center().x, sq.min.y),
+            Pos2::new(sq.center().x, sq.max.y),
+        ],
+        Stroke::new(0.7_f32, BORDER_HAIRLINE),
+    );
+
+    let max_r_mm = det
+        .spot_hits
+        .iter()
+        .map(|h| (h.local_y_mm - det.centroid_y_mm).hypot(h.local_z_mm - det.centroid_z_mm))
+        .fold(0.0_f64, f64::max)
+        .max(0.005)
+        * 1.25;
+    let half_px = side * 0.48;
+
+    // RMS spot radius dashed/amber reference ring
+    let rms_mm = det.rms_spot_radius_um * 1e-3;
+    let rms_px = ((rms_mm / max_r_mm) as f32 * half_px).clamp(1.5, half_px);
+    painter.circle_stroke(sq.center(), rms_px, Stroke::new(1.2_f32, ACCENT_AMBER));
+
+    for h in &det.spot_hits {
+        let dy = h.local_y_mm - det.centroid_y_mm;
+        let dz = h.local_z_mm - det.centroid_z_mm;
+        let sx = sq.center().x + (dy / max_r_mm) as f32 * half_px;
+        let sy = sq.center().y - (dz / max_r_mm) as f32 * half_px;
+        if sq.contains(Pos2::new(sx, sy)) {
+            painter.circle_filled(Pos2::new(sx, sy), 2.3, spec_color(h.lambda_nm, 235));
+        }
+    }
+
+    let scale_label = if max_r_mm < 1.0 {
+        format!("±{:.1} μm", max_r_mm * 1000.0)
+    } else {
+        format!("±{:.2} mm", max_r_mm)
+    };
+    painter.text(
+        Pos2::new(sq.max.x + 6.0, sq.min.y + 4.0),
+        egui::Align2::LEFT_TOP,
+        scale_label,
+        egui::FontId::monospace(9.5),
+        TEXT_SECONDARY,
+    );
+    painter.text(
+        Pos2::new(sq.max.x + 6.0, sq.min.y + 18.0),
+        egui::Align2::LEFT_TOP,
+        format!("RMS {:.1}μm", det.rms_spot_radius_um),
+        egui::FontId::monospace(9.5),
+        ACCENT_AMBER,
+    );
 }

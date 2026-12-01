@@ -24,7 +24,8 @@ fn main() -> eframe::Result<()> {
             scene,
             preset_id,
             status_note,
-        }) => Some((scene, preset_id, status_note)),
+            start_3d,
+        }) => Some((*scene, preset_id, status_note, start_3d)),
         Err(err) => {
             eprintln!("error: {err}");
             std::process::exit(1);
