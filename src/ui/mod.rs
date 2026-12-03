@@ -27,7 +27,7 @@ use crate::optics::tracer3d::{
 };
 use crate::optics::{Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_F};
 use crate::presets::{build_preset, PRESETS};
-use crate::render3d::{render_scene_3d_png, RaytraceWorld3D};
+use crate::render3d::{render_scene_3d_png, RaytraceWorld3D, Render3DSettings};
 use crate::ui::canvas::{
     draw_optical_canvas, get_item_position, set_item_angle, set_item_position, BenchTool,
     CanvasInteraction, CanvasView, SelectedItem,
@@ -112,6 +112,11 @@ impl LightLabApp {
             .first()
             .map(|e| SelectedItem::Element(e.id));
 
+        let mut viewport3d = Viewport3DState::default();
+        if preset_id == "studio_prism_caustic" {
+            viewport3d.render_settings = Render3DSettings::studio_photo();
+        }
+
         Self {
             scene,
             active_preset_id: preset_id,
@@ -125,7 +130,7 @@ impl LightLabApp {
             trace3d: TraceResult3D::default(),
             analysis3d: Analysis3D::default(),
             world3d: None,
-            viewport3d: Viewport3DState::default(),
+            viewport3d,
             dirty_3d: true,
             scene_rev: 1,
             view: CanvasView::default(),
@@ -183,7 +188,11 @@ impl LightLabApp {
     fn recompute_3d(&mut self) {
         self.trace3d = trace_scene_3d(&self.scene, self.viewport3d.trace_cfg);
         self.analysis3d = analyze_optics_3d(&self.scene, &self.trace3d);
-        self.world3d = Some(RaytraceWorld3D::build(&self.scene, &self.trace3d));
+        self.world3d = Some(RaytraceWorld3D::build_with_settings(
+            &self.scene,
+            &self.trace3d,
+            &self.viewport3d.render_settings,
+        ));
         self.scene_rev = self.scene_rev.wrapping_add(1);
         self.dirty_3d = false;
     }
@@ -198,8 +207,16 @@ impl LightLabApp {
             .first()
             .map(|e| SelectedItem::Element(e.id));
         self.view.ruler_pts = None;
-        if self.scene.has_3d_offsets() {
+        if id == "studio_prism_caustic" {
             self.view_mode = ViewMode::Mode3D;
+            self.viewport3d.render_settings = Render3DSettings::studio_photo();
+        } else if self.scene.has_3d_offsets() {
+            self.view_mode = ViewMode::Mode3D;
+            if self.viewport3d.render_settings.gobo_shadow {
+                self.viewport3d.render_settings = Render3DSettings::default();
+            }
+        } else if self.viewport3d.render_settings.gobo_shadow {
+            self.viewport3d.render_settings = Render3DSettings::default();
         }
         self.recompute();
         self.needs_fit = true;
@@ -739,7 +756,7 @@ impl eframe::App for LightLabApp {
                             &mut self.viewport3d,
                             &mut self.selected,
                         );
-                        if out.trace_cfg_changed {
+                        if out.trace_cfg_changed || out.world_rebuild_needed {
                             self.dirty_3d = true;
                         }
                     }

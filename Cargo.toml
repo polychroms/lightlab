@@ -1,6 +1,6 @@
 [package]
 name = "lightlab"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Precision 2D & 3D scientific optics studio & CLI with Sellmeier dispersion, Mueller-Stokes polarization, conic/aspheric skew ray tracing, real 3D raytraced rendering, ABCD paraxial solver, optimizer, and SVG/PNG export"
 license = "MIT"

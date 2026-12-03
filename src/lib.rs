@@ -450,16 +450,53 @@ mod tests {
         // 4. Real per-pixel 3D raytraced PNG render (glass refraction, mirror reflection, volumetric beams)
         let mut cam = Camera3D::default();
         cam.fit_scene(&peri);
-        let png = render_scene_3d_png(
-            &peri,
-            &tr_3d,
-            &cam,
-            &Render3DSettings::default(),
-            320,
-            180,
-        )
-        .expect("3D raytraced PNG");
+        let quick_set = Render3DSettings {
+            target_spp: 2,
+            caustic_photons: 12_000,
+            ..Default::default()
+        };
+        let png = render_scene_3d_png(&peri, &tr_3d, &cam, &quick_set, 320, 180)
+            .expect("3D raytraced PNG");
         assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
         assert!(png.len() > 2_000);
+
+        // 5. Continuous CIE 1931 spectral white-balance + Studio Crystal Prism spectral photon-mapped caustics
+        use crate::render3d::{spectral_cie_rgb, RaytraceWorld3D};
+        let mut sum = [0.0_f64; 3];
+        let n_lam = 310;
+        for i in 0..n_lam {
+            let lam = 390.0 + (i as f64 + 0.5);
+            let c = spectral_cie_rgb(lam);
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+        }
+        for ch in sum {
+            let avg = ch / n_lam as f64;
+            assert!(
+                (avg - 1.0).abs() < 0.03,
+                "CIE spectral integral must white-balance to ~1.0, got {avg}"
+            );
+        }
+
+        let studio_scene = build_preset("studio_prism_caustic");
+        let studio_trace = trace_scene_3d(&studio_scene, Trace3DConfig::default());
+        let mut studio_set = Render3DSettings::studio_photo();
+        studio_set.caustic_photons = 32_000;
+        studio_set.target_spp = 4;
+        let world = RaytraceWorld3D::build_with_settings(&studio_scene, &studio_trace, &studio_set);
+        assert!(
+            world.caustic_map.photon_hits > 10_000,
+            "Studio crystal prism must deposit >10k real spectral caustic photons, got {}",
+            world.caustic_map.photon_hits
+        );
+        assert!(world.caustic_map.total_energy > 1.0);
+        let mut hero_cam = Camera3D::default();
+        hero_cam.fit_studio_hero(&studio_scene);
+        let studio_png =
+            render_scene_3d_png(&studio_scene, &studio_trace, &hero_cam, &studio_set, 320, 180)
+                .expect("Studio crystal prism caustic PNG");
+        assert!(studio_png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        assert!(studio_png.len() > 3_000);
     }
 }

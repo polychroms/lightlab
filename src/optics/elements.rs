@@ -313,17 +313,19 @@ impl Default for SimulationSettings {
     }
 }
 
-/// Optional out-of-plane 3D elevation (z_mm) and pitch tilt (pitch_deg) for any source or element.
+/// Optional out-of-plane 3D elevation (z_mm), pitch tilt (pitch_deg), and prism/plate half-height override.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Transform3D {
     pub z_mm: f64,
     pub pitch_deg: f64,
+    #[serde(default)]
+    pub extrude_half_z: f64,
 }
 
 impl Transform3D {
     #[inline]
     pub fn is_zero(self) -> bool {
-        self.z_mm.abs() < 1e-9 && self.pitch_deg.abs() < 1e-9
+        self.z_mm.abs() < 1e-9 && self.pitch_deg.abs() < 1e-9 && self.extrude_half_z.abs() < 1e-9
     }
 }
 

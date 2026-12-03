@@ -2,28 +2,103 @@ use std::io::Cursor;
 
 use image::{ImageFormat, RgbaImage};
 
-use crate::optics::elements::{Coating, ElementKind, Frame3D, PolarizerKind, Scene, SourceKind};
+use crate::optics::elements::{
+    Coating, ElementKind, Frame3D, PolarizerKind, Scene, SourceKind, SpectrumMode,
+};
 use crate::optics::geometry::{
     conic_asphere_sag, conic_sag, effective_lens_half_height, effective_lens_half_height_asph,
     prism_vertices_local, Asphere, EPS_T,
 };
 use crate::optics::material::{fresnel_full, Material};
 use crate::optics::tracer3d::{
-    intersect_conic_asphere_3d, intersect_cylinder_rim_3d, intersect_prism_3d,
-    intersect_rect_plate_3d, plate_half_z, prism_half_z, TraceResult3D,
+    intersect_conic_asphere_3d, intersect_cylinder_rim_3d, intersect_prism_3d_h,
+    intersect_rect_plate_3d, plate_half_z, prism_half_z_eff, TraceResult3D,
 };
-use crate::optics::{wavelength_to_rgb, Vec3, LAMBDA_C, LAMBDA_D, LAMBDA_E, LAMBDA_F};
+use crate::optics::{wavelength_to_rgb, Vec2, Vec3, LAMBDA_C, LAMBDA_D, LAMBDA_E, LAMBDA_F};
 
 // ============================================================================
-// ORBIT 3D CAMERA
+// CONTINUOUS CIE 1931 SPECTRAL COLOR MATCHING (380 - 740 nm -> Linear sRGB)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Wyman-Sloan-Shirley (2013) analytic piecewise-Gaussian CIE 1931 XYZ fit converted to linear sRGB,
+/// normalized so integrating uniformly over [390, 700] nm yields exact neutral white (1.0, 1.0, 1.0).
+#[inline]
+pub fn spectral_cie_rgb(lambda_nm: f64) -> [f64; 3] {
+    let t1 = (lambda_nm - 442.0) * if lambda_nm < 442.0 { 0.0624 } else { 0.0374 };
+    let t2 = (lambda_nm - 599.8) * if lambda_nm < 599.8 { 0.0264 } else { 0.0323 };
+    let t3 = (lambda_nm - 501.1) * if lambda_nm < 501.1 { 0.0490 } else { 0.0382 };
+    let x = 0.362 * (-0.5 * t1 * t1).exp()
+        + 1.056 * (-0.5 * t2 * t2).exp()
+        - 0.065 * (-0.5 * t3 * t3).exp();
+
+    let u1 = (lambda_nm - 568.8) * if lambda_nm < 568.8 { 0.0213 } else { 0.0247 };
+    let u2 = (lambda_nm - 530.9) * if lambda_nm < 530.9 { 0.0613 } else { 0.0322 };
+    let y = 0.821 * (-0.5 * u1 * u1).exp() + 0.286 * (-0.5 * u2 * u2).exp();
+
+    let v1 = (lambda_nm - 437.0) * if lambda_nm < 437.0 { 0.0845 } else { 0.0278 };
+    let v2 = (lambda_nm - 459.0) * if lambda_nm < 459.0 { 0.0385 } else { 0.0725 };
+    let z = 1.217 * (-0.5 * v1 * v1).exp() + 0.681 * (-0.5 * v2 * v2).exp();
+
+    // IEC 61966-2-1 XYZ -> linear sRGB
+    let r = (3.2406 * x - 1.5372 * y - 0.4986 * z).max(0.0);
+    let g = (-0.9689 * x + 1.8758 * y + 0.0415 * z).max(0.0);
+    let b = (0.0557 * x - 0.2040 * y + 1.0570 * z).max(0.0);
+
+    // Exact channel integrals over [390, 700] nm (mean over 310 nm span) so white averages to (1,1,1)
+    [r / 0.5676, g / 0.3723, b / 0.3521]
+}
+
+// ============================================================================
+// ORBIT 3D CAMERA & STUDIO SETTINGS
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraPreset3D {
     Isometric,
     TopDown,
     SideXZ,
     FrontYZ,
+    StudioHero,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudioBackdrop {
+    #[default]
+    Breadboard,
+    BrightStudio,
+    Darkroom,
+    Void,
+}
+
+impl StudioBackdrop {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Breadboard => "M6 Breadboard",
+            Self::BrightStudio => "Bright Studio",
+            Self::Darkroom => "Darkroom",
+            Self::Void => "Void",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "breadboard" | "bench" | "lab" => Some(Self::Breadboard),
+            "bright" | "studio" | "brightstudio" | "white" | "photo" => Some(Self::BrightStudio),
+            "dark" | "darkroom" | "slate" | "obsidian" => Some(Self::Darkroom),
+            "void" | "none" | "space" => Some(Self::Void),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn has_table(self) -> bool {
+        !matches!(self, Self::Void)
+    }
+
+    #[inline]
+    pub fn flush_on_table(self) -> bool {
+        matches!(self, Self::BrightStudio | Self::Darkroom)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +187,10 @@ impl Camera3D {
                 self.yaw_rad = (10.0_f64).to_radians();
                 self.pitch_rad = (16.0_f64).to_radians();
             }
+            CameraPreset3D::StudioHero => {
+                self.yaw_rad = (-92.0_f64).to_radians();
+                self.pitch_rad = (37.5_f64).to_radians();
+            }
         }
     }
 
@@ -131,7 +210,8 @@ impl Camera3D {
         }
         for e in &scene.elements {
             let f = scene.element_frame_3d(e);
-            let pad = element_bound_radius(&e.kind).max(15.0);
+            let ext = scene.transform_3d(e.id).extrude_half_z;
+            let pad = element_bound_radius(&e.kind, ext).max(15.0);
             include(f.origin, pad);
         }
 
@@ -143,6 +223,24 @@ impl Camera3D {
         let span = (max_p - min_p).norm().max(110.0);
         let half_fov = (self.fov_y_deg.to_radians() * 0.5).tan().max(0.15);
         self.distance = (span * 0.52 / half_fov).clamp(80.0, 2200.0);
+    }
+
+    pub fn fit_studio_hero(&mut self, scene: &Scene) {
+        // Dramatic macro photography framing focused on the crystal prism & rainbow caustic floor
+        let focus = scene
+            .elements
+            .iter()
+            .find(|e| e.enabled && matches!(e.kind, ElementKind::Prism { .. }))
+            .map(|e| {
+                let f = scene.element_frame_3d(e);
+                Vec3::new(f.origin.x + 6.0, f.origin.y - 30.0, f.origin.z - 10.0)
+            })
+            .unwrap_or(Vec3::new(6.0, -28.0, -10.0));
+        self.target = focus;
+        self.yaw_rad = (-92.0_f64).to_radians();
+        self.pitch_rad = (37.5_f64).to_radians();
+        self.distance = 318.0;
+        self.fov_y_deg = 36.0;
     }
 
     pub fn orbit(&mut self, dx_px: f64, dy_px: f64) {
@@ -165,11 +263,21 @@ impl Camera3D {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Render3DSettings {
+    pub backdrop: StudioBackdrop,
     pub show_bench_table: bool,
+    pub show_emitters: bool,
     pub chromatic_glass: bool,
+    pub spectral_rt: bool,
+    pub caustics_enabled: bool,
+    pub caustic_photons: usize,
+    pub gobo_shadow: bool,
     pub show_beams: bool,
     pub beam_brightness: f32,
+    pub bloom_strength: f32,
+    pub dof_aperture_mm: f32,
+    pub exposure: f32,
     pub max_camera_bounces: u32,
+    pub target_spp: u32,
     pub wireframe_overlay: bool,
     pub wireframe_only: bool,
 }
@@ -177,11 +285,46 @@ pub struct Render3DSettings {
 impl Default for Render3DSettings {
     fn default() -> Self {
         Self {
+            backdrop: StudioBackdrop::Breadboard,
             show_bench_table: true,
+            show_emitters: true,
             chromatic_glass: true,
+            spectral_rt: true,
+            caustics_enabled: true,
+            caustic_photons: 160_000,
+            gobo_shadow: false,
             show_beams: true,
             beam_brightness: 1.0,
-            max_camera_bounces: 5,
+            bloom_strength: 0.28,
+            dof_aperture_mm: 0.0,
+            exposure: 1.0,
+            max_camera_bounces: 8,
+            target_spp: 32,
+            wireframe_overlay: false,
+            wireframe_only: false,
+        }
+    }
+}
+
+impl Render3DSettings {
+    /// Preset configuration matching high-contrast studio crystal prism caustic photography.
+    pub fn studio_photo() -> Self {
+        Self {
+            backdrop: StudioBackdrop::BrightStudio,
+            show_bench_table: true,
+            show_emitters: false,
+            chromatic_glass: true,
+            spectral_rt: true,
+            caustics_enabled: true,
+            caustic_photons: 360_000,
+            gobo_shadow: true,
+            show_beams: false,
+            beam_brightness: 0.55,
+            bloom_strength: 0.42,
+            dof_aperture_mm: 0.0,
+            exposure: 1.16,
+            max_camera_bounces: 10,
+            target_spp: 32,
             wireframe_overlay: false,
             wireframe_only: false,
         }
@@ -195,10 +338,11 @@ pub enum Picked3D {
 }
 
 // ============================================================================
-// PRECOMPUTED 3D RAYTRACING WORLD
+// LINEAR HDR COLOR & QUASI-RANDOM SAMPLER
 // ============================================================================
 
 const DET_TEX_RES: usize = 64;
+const CAUSTIC_RES: usize = 1024;
 const MAX_VOL_BEAMS: usize = 720;
 
 #[derive(Debug, Clone, Copy)]
@@ -208,6 +352,10 @@ impl Rgb {
     const ZERO: Self = Self(0.0, 0.0, 0.0);
     const WHITE: Self = Self(1.0, 1.0, 1.0);
 
+    #[inline]
+    fn from_arr(a: [f64; 3]) -> Self {
+        Self(a[0], a[1], a[2])
+    }
     #[inline]
     fn add(self, o: Self) -> Self {
         Self(self.0 + o.0, self.1 + o.1, self.2 + o.2)
@@ -254,12 +402,592 @@ fn linear_to_srgb_u8(x: f64) -> u8 {
     (t.powf(1.0 / 2.2).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// Fast deterministic splitmix64 PRNG for path tracing & photon emission.
+#[derive(Clone, Copy)]
+struct FastRng(u64);
+
+impl FastRng {
+    #[inline]
+    fn new(seed: u64) -> Self {
+        let mut r = Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15));
+        let _ = r.next_u64();
+        r
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+/// Low-discrepancy R2 2D quasirandom point for rapid AA & spectral convergence.
+#[inline]
+fn r2_sample(n: u32, shift_x: f64, shift_y: f64) -> (f64, f64) {
+    const A1: f64 = 0.754_877_666_246_692_7;
+    const A2: f64 = 0.569_840_290_998_053_2;
+    let nf = (n + 1) as f64;
+    ((shift_x + nf * A1).fract(), (shift_y + nf * A2).fract())
+}
+
+// ============================================================================
+// 2D SPECTRAL PHOTON-MAPPED CAUSTIC LIGHT MAP ON TABLETOP
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct CausticMap {
+    res: usize,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    pixels: Vec<[f32; 3]>,
+    pub photon_hits: usize,
+    pub total_energy: f64,
+}
+
+impl CausticMap {
+    fn empty(min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Self {
+        Self {
+            res: 1,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            pixels: vec![[0.0; 3]],
+            photon_hits: 0,
+            total_energy: 0.0,
+        }
+    }
+
+    #[inline]
+    fn sample(&self, wx: f64, wy: f64) -> Rgb {
+        if self.res <= 1 {
+            return Rgb::ZERO;
+        }
+        let u = (wx - self.min_x) / (self.max_x - self.min_x).max(1e-6);
+        let v = (wy - self.min_y) / (self.max_y - self.min_y).max(1e-6);
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return Rgb::ZERO;
+        }
+        let fx = u * (self.res - 1) as f64;
+        let fy = v * (self.res - 1) as f64;
+        let x0 = (fx as usize).min(self.res - 1);
+        let y0 = (fy as usize).min(self.res - 1);
+        let x1 = (x0 + 1).min(self.res - 1);
+        let y1 = (y0 + 1).min(self.res - 1);
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+
+        let load = |x: usize, y: usize| -> Rgb {
+            let p = self.pixels[y * self.res + x];
+            Rgb(p[0] as f64, p[1] as f64, p[2] as f64)
+        };
+        let c00 = load(x0, y0);
+        let c10 = load(x1, y0);
+        let c01 = load(x0, y1);
+        let c11 = load(x1, y1);
+        c00.lerp(c10, tx).lerp(c01.lerp(c11, tx), ty)
+    }
+
+    fn build(scene: &Scene, world: &RaytraceWorld3D, total_photons: usize) -> Self {
+        let min_x = world.table_min_x;
+        let max_x = world.table_max_x;
+        let min_y = world.table_min_y;
+        let max_y = world.table_max_y;
+        let n_total = total_photons.clamp(4_000, 600_000);
+
+        let enabled_sources: Vec<_> = scene
+            .sources
+            .iter()
+            .filter(|s| s.enabled && s.power_mw > 0.0)
+            .collect();
+        if enabled_sources.is_empty() {
+            return Self::empty(min_x, max_x, min_y, max_y);
+        }
+
+        let res = CAUSTIC_RES;
+        let span_x = (max_x - min_x).max(10.0);
+        let span_y = (max_y - min_y).max(10.0);
+        let texel_area = (span_x / res as f64) * (span_y / res as f64);
+
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        let per_thread = n_total.div_ceil(n_threads);
+
+        let per_source = (per_thread / enabled_sources.len().max(1)).max(256);
+        let total_emitted_f = (n_threads * per_source * enabled_sources.len()) as f64;
+        // Area-aware radiance normalization so caustic intensity stays consistent across zoom/scene sizes
+        let norm_scale = (1120.0 * texel_area.sqrt().max(0.18)) / total_emitted_f.max(1.0);
+
+        let primary_optic_pos = world
+            .elements
+            .first()
+            .map(|e| e.frame.origin)
+            .unwrap_or(Vec3::ZERO);
+
+        let thread_results: Vec<(Vec<[f32; 3]>, usize)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for tid in 0..n_threads {
+                let srcs = &enabled_sources;
+                handles.push(scope.spawn(move || {
+                    let mut buf = vec![[0.0_f32; 3]; res * res];
+                    let mut hits = 0usize;
+                    let mut rng = FastRng::new(0xC0A5_71C0_u64 ^ ((tid as u64 + 1) * 0x517C_C1B7));
+
+                    for src in srcs {
+                        let frame = scene.source_frame_3d(src);
+                        let t3 = scene.transform_3d(src.id);
+                        let is_pitched_down = t3.pitch_deg < -0.35;
+                        let power_scale = (src.power_mw / 10.0).clamp(0.2, 6.0);
+                        let dist_to_optic = (primary_optic_pos - frame.origin)
+                            .dot(frame.ex)
+                            .clamp(15.0, 420.0);
+
+                        // For polychromatic sources, trace a coherent 8-wavelength spectral bundle
+                        // along every spatial ray so achromatic Fresnel/TIR white ribbons sum to pure
+                        // speckle-free white while dispersive rainbows form silky continuous spectra!
+                        let (n_bundles, bundle_waves): (usize, usize) = match src.spectrum {
+                            SpectrumMode::Monochromatic { .. } => (per_source, 1),
+                            SpectrumMode::FraunhoferFDC | SpectrumMode::Visible7 => {
+                                ((per_source / 8).max(32), 8)
+                            }
+                        };
+                        let total_bundles = (n_bundles * n_threads).max(1);
+                        let jitter_amp = 0.65 / (total_bundles as f64).sqrt();
+                        let wave_scale = (per_source as f64) / ((n_bundles * bundle_waves) as f64);
+
+                        for bi in 0..n_bundles {
+                            // Single global R2 quasi-random lattice across all threads + sub-cell
+                            // blue-noise jitter -> zero Moire/lattice dots, velvet-smooth caustics!
+                            let global_bi = (tid * n_bundles + bi) as u32;
+                            let (ru, rs) = r2_sample(global_bi, 0.3719, 0.6183);
+                            let q_u = (ru + (rng.next_f64() - 0.5) * jitter_amp).clamp(0.0, 1.0);
+                            let q_s = (rs + (rng.next_f64() - 0.5) * jitter_amp).clamp(0.0, 1.0);
+
+                            // Emit real 3D grazing spatial ray aimed cleanly through the optic aperture onto the tabletop
+                            let (origin, dir) = match src.kind {
+                                SourceKind::SingleRay => {
+                                    let dy = (q_u - 0.5) * 1.4;
+                                    let d = if is_pitched_down {
+                                        frame.ex
+                                    } else {
+                                        let slope = -(0.012 + q_s * q_s * 0.14);
+                                        (frame.ex + Vec3::new(0.0, 0.0, slope)).normalized()
+                                    };
+                                    let z_emit = if is_pitched_down {
+                                        frame.origin.z + (rng.next_f64() - 0.5) * 1.2
+                                    } else {
+                                        let z_at_opt = world.table_z + 0.15 + rng.next_f64() * 14.0;
+                                        z_at_opt - (d.z / d.x.hypot(d.y).max(0.2)) * dist_to_optic
+                                    };
+                                    (
+                                        Vec3::new(
+                                            frame.origin.x + frame.ey.x * dy,
+                                            frame.origin.y + frame.ey.y * dy,
+                                            z_emit,
+                                        ),
+                                        d,
+                                    )
+                                }
+                                SourceKind::Collimated { beam_width, .. } => {
+                                    let half_w = 0.5 * beam_width.max(0.5);
+                                    let u = (q_u * 2.0 - 1.0) * half_w;
+                                    if is_pitched_down {
+                                        let z_off = (q_s * 2.0 - 1.0) * half_w.min(18.0);
+                                        let pos = frame.origin + frame.ey * u + frame.ez * z_off;
+                                        (pos, frame.ex)
+                                    } else {
+                                        // True collimated grazing light sheet: fixed ~8.8 deg grazing slope so
+                                        // the 2D R2 quasi-random lattice (q_u, q_s) maps bijectively 1-to-1 onto
+                                        // tabletop (x, y) -> O(1/N) QMC convergence, silky grain-free ribbons & rainbows!
+                                        let h_span = (world.optical_top_z - world.table_z)
+                                            .clamp(12.0, 44.0)
+                                            .min(half_w * 2.8 + 16.0);
+                                        let z_at_opt = world.table_z + 0.05 + q_s * h_span;
+                                        let slope = -0.155;
+                                        let d = (frame.ex + Vec3::new(0.0, 0.0, slope)).normalized();
+                                        let z_emit = (z_at_opt - slope * dist_to_optic)
+                                            .min(world.optical_top_z + 180.0);
+                                        let p_xy = frame.origin + frame.ey * u;
+                                        (Vec3::new(p_xy.x, p_xy.y, z_emit), d)
+                                    }
+                                }
+                                SourceKind::PointFan { half_angle_deg, .. } => {
+                                    let ha = half_angle_deg.clamp(0.5, 80.0).to_radians();
+                                    let ay = (q_u * 2.0 - 1.0) * ha;
+                                    let az = if is_pitched_down {
+                                        (q_s * 2.0 - 1.0) * ha
+                                    } else {
+                                        -(0.015 + q_s * q_s * 0.16)
+                                    };
+                                    let d = (frame.ex
+                                        + frame.ey * ay.tan()
+                                        + frame.ez * az.tan())
+                                    .normalized();
+                                    let z_o = if is_pitched_down {
+                                        frame.origin.z
+                                    } else {
+                                        let z_at_opt = world.table_z + 1.0 + rng.next_f64() * 18.0;
+                                        z_at_opt - az.tan() * dist_to_optic
+                                    };
+                                    (Vec3::new(frame.origin.x, frame.origin.y, z_o), d)
+                                }
+                            };
+
+                            let lam_jitter = rng.next_f64();
+                            for wi in 0..bundle_waves {
+                                let lam = match src.spectrum {
+                                    SpectrumMode::Monochromatic { lambda_nm } => {
+                                        lambda_nm.clamp(380.0, 740.0)
+                                    }
+                                    SpectrumMode::FraunhoferFDC | SpectrumMode::Visible7 => {
+                                        let strat = ((wi as f64) + lam_jitter) / (bundle_waves as f64);
+                                        390.0 + strat * 315.0
+                                    }
+                                };
+                                let spec = match src.spectrum {
+                                    SpectrumMode::Monochromatic { .. } => {
+                                        let c = wavelength_to_linear_rgb(lam);
+                                        [c.0, c.1, c.2]
+                                    }
+                                    _ => spectral_cie_rgb(lam),
+                                };
+                                let fmul = power_scale * norm_scale * wave_scale;
+                                hits += trace_caustic_photon(
+                                    world,
+                                    origin,
+                                    dir,
+                                    lam,
+                                    [spec[0] * fmul, spec[1] * fmul, spec[2] * fmul],
+                                    world.ambient,
+                                    false,
+                                    0,
+                                    &mut rng,
+                                    &mut buf,
+                                    res,
+                                    min_x,
+                                    max_x,
+                                    min_y,
+                                    max_y,
+                                );
+                            }
+                        }
+                    }
+                    (buf, hits)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let mut merged = vec![[0.0_f32; 3]; res * res];
+        let mut total_hits = 0usize;
+        for (buf, hits) in thread_results {
+            total_hits += hits;
+            for (dst, src) in merged.iter_mut().zip(buf.iter()) {
+                dst[0] += src[0];
+                dst[1] += src[1];
+                dst[2] += src[2];
+            }
+        }
+
+        // Smooth 7x7 separable Gaussian polish (three 3x3 binomial passes, sigma ~ 1.22 texels)
+        // -> velvety grain-free white ribbons & razor-sharp continuous rainbows!
+        let pass1 = blur_rgb_grid_3x3(&merged, res, res);
+        let pass2 = blur_rgb_grid_3x3(&pass1, res, res);
+        let smooth = blur_rgb_grid_3x3(&pass2, res, res);
+        let total_energy: f64 = smooth
+            .iter()
+            .map(|p| (p[0] + p[1] + p[2]) as f64)
+            .sum();
+
+        Self {
+            res,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            pixels: smooth,
+            photon_hits: total_hits,
+            total_energy,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_caustic_photon(
+    world: &RaytraceWorld3D,
+    mut ro: Vec3,
+    mut rd: Vec3,
+    lambda_nm: f64,
+    mut flux: [f64; 3],
+    mut medium: Material,
+    mut interacted: bool,
+    start_bounce: u32,
+    rng: &mut FastRng,
+    buf: &mut [[f32; 3]],
+    res: usize,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+) -> usize {
+    let mut hits = 0usize;
+
+    for bounce in start_bounce..10 {
+        if flux[0] + flux[1] + flux[2] < 1e-8 {
+            break;
+        }
+        // Check optical elements + table (NO posts, NO emitters — pure physical optics!)
+        let hit = world.intersect_scene(ro, rd, true, false, false);
+        let Some(hit) = hit else {
+            break;
+        };
+
+        match hit.mat {
+            CamMat::BenchTable => {
+                // Only deposit optically-interacted caustics (refracted rainbows, Fresnel ribbons,
+                // focused lens cusps) so the un-refracted emitter never washes out the studio floor!
+                if interacted {
+                    let gain = 3.8;
+                    let deposit = [flux[0] * gain, flux[1] * gain, flux[2] * gain];
+                    splat_photon(
+                        buf, res, min_x, max_x, min_y, max_y, hit.pos.x, hit.pos.y, deposit,
+                    );
+                    hits += 1;
+                }
+                break;
+            }
+
+            CamMat::OpticalGlass {
+                side_a,
+                side_b,
+                coating,
+                ..
+            } => {
+                interacted = true;
+                let entering_a = rd.dot(hit.normal) < 0.0;
+                let (mat_in, mat_out, n_face) = if entering_a {
+                    (side_b, side_a, hit.normal)
+                } else {
+                    (side_a, side_b, -hit.normal)
+                };
+                let n1 = mat_in.refractive_index(lambda_nm);
+                let n2 = mat_out.refractive_index(lambda_nm);
+                let cos_i = (-rd.dot(n_face)).clamp(0.0, 1.0);
+                let (rs, rp, cos_t_opt, _) = fresnel_full(n1, n2, cos_i);
+                let r_dir = rd.reflect(n_face).normalized();
+
+                match cos_t_opt {
+                    None => {
+                        // Exact TIR inside crystal glass!
+                        ro = hit.pos + r_dir * 1e-4;
+                        rd = r_dir;
+                        medium = mat_in;
+                    }
+                    Some(cos_t) => {
+                        let refl_prob = match coating {
+                            Coating::Uncoated => (0.5 * (rs + rp)).clamp(0.0, 1.0),
+                            Coating::IdealAR => 0.0,
+                            Coating::ResidualAR { reflectance } => reflectance.clamp(0.0, 1.0),
+                        };
+                        let eta = n1 / n2;
+                        let t_dir = (rd * eta + n_face * (eta * cos_i - cos_t)).normalized();
+
+                        // Deterministically split reflection + transmission on early glass interfaces so BOTH
+                        // the primary rainbow AND internal Fresnel white ribbons are butter-smooth & noise-free!
+                        if bounce < 2 && refl_prob > 0.025 && (1.0 - refl_prob) > 0.025 {
+                            let r_flux = [
+                                flux[0] * refl_prob,
+                                flux[1] * refl_prob,
+                                flux[2] * refl_prob,
+                            ];
+                            hits += trace_caustic_photon(
+                                world,
+                                hit.pos + r_dir * 1e-4,
+                                r_dir,
+                                lambda_nm,
+                                r_flux,
+                                mat_in,
+                                true,
+                                bounce + 1,
+                                rng,
+                                buf,
+                                res,
+                                min_x,
+                                max_x,
+                                min_y,
+                                max_y,
+                            );
+                            let t_scale = 1.0 - refl_prob;
+                            flux = [flux[0] * t_scale, flux[1] * t_scale, flux[2] * t_scale];
+                            ro = hit.pos + t_dir * 1e-4;
+                            rd = t_dir;
+                            medium = mat_out;
+                        } else if rng.next_f64() < refl_prob {
+                            ro = hit.pos + r_dir * 1e-4;
+                            rd = r_dir;
+                            medium = mat_in;
+                        } else {
+                            ro = hit.pos + t_dir * 1e-4;
+                            rd = t_dir;
+                            medium = mat_out;
+                        }
+                    }
+                }
+            }
+
+            CamMat::MirrorFront { reflectivity, .. } => {
+                interacted = true;
+                let n = face_forward(hit.normal, rd);
+                let r_dir = rd.reflect(n).normalized();
+                let r = reflectivity.clamp(0.0, 1.0);
+                flux = [flux[0] * r, flux[1] * r, flux[2] * r];
+                ro = hit.pos + r_dir * 1e-4;
+                rd = r_dir;
+            }
+
+            CamMat::BeamSplitter { reflectivity, .. } => {
+                interacted = true;
+                let n = face_forward(hit.normal, rd);
+                let r = reflectivity.clamp(0.0, 1.0);
+                if rng.next_f64() < r {
+                    let r_dir = rd.reflect(n).normalized();
+                    ro = hit.pos + r_dir * 1e-4;
+                    rd = r_dir;
+                } else {
+                    ro = hit.pos + rd * 1e-4;
+                }
+            }
+
+            CamMat::GratingFace { disp_world, .. } => {
+                interacted = true;
+                let n_med = medium.refractive_index(lambda_nm);
+                let order = (rng.next_u64() % 3) as i32 - 1;
+                let shift = (order as f64) * (lambda_nm * 1e-6) * 600.0 / n_med;
+                let dot_n = rd.dot(hit.normal);
+                let out_n = hit.normal * if dot_n >= 0.0 { 1.0 } else { -1.0 };
+                let d_tan = (rd - hit.normal * dot_n) + disp_world * shift;
+                let t2 = d_tan.norm_sq();
+                if t2 >= 0.999 {
+                    break;
+                }
+                rd = (d_tan + out_n * (1.0 - t2).sqrt()).normalized();
+                ro = hit.pos + rd * 1e-4;
+            }
+
+            CamMat::WaveplateFace { .. } => {
+                ro = hit.pos + rd * 1e-4;
+            }
+
+            CamMat::DetectorFace { .. }
+            | CamMat::ApertureBaffle { .. }
+            | CamMat::RimMetal { .. }
+            | CamMat::SourceBody { .. }
+            | CamMat::SourceLens { .. }
+            | CamMat::PostMetal => break,
+        }
+    }
+    hits
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn splat_photon(
+    buf: &mut [[f32; 3]],
+    res: usize,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    wx: f64,
+    wy: f64,
+    rgb: [f64; 3],
+) {
+    let u = (wx - min_x) / (max_x - min_x).max(1e-6);
+    let v = (wy - min_y) / (max_y - min_y).max(1e-6);
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return;
+    }
+    let fx = u * (res - 1) as f64;
+    let fy = v * (res - 1) as f64;
+    let x0 = (fx.floor() as usize).min(res - 1);
+    let y0 = (fy.floor() as usize).min(res - 1);
+    let x1 = (x0 + 1).min(res - 1);
+    let y1 = (y0 + 1).min(res - 1);
+    let tx = fx - x0 as f64;
+    let ty = fy - y0 as f64;
+
+    let weights = [
+        (x0, y0, (1.0 - tx) * (1.0 - ty)),
+        (x1, y0, tx * (1.0 - ty)),
+        (x0, y1, (1.0 - tx) * ty),
+        (x1, y1, tx * ty),
+    ];
+    for (x, y, w) in weights {
+        let p = &mut buf[y * res + x];
+        p[0] += (rgb[0] * w) as f32;
+        p[1] += (rgb[1] * w) as f32;
+        p[2] += (rgb[2] * w) as f32;
+    }
+}
+
+fn blur_rgb_grid_3x3(src: &[[f32; 3]], w: usize, h: usize) -> Vec<[f32; 3]> {
+    let mut tmp = vec![[0.0_f32; 3]; w * h];
+    let mut dst = vec![[0.0_f32; 3]; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let a = src[row + xm];
+            let b = src[row + x];
+            let c = src[row + xp];
+            tmp[row + x] = [
+                0.25 * a[0] + 0.5 * b[0] + 0.25 * c[0],
+                0.25 * a[1] + 0.5 * b[1] + 0.25 * c[1],
+                0.25 * a[2] + 0.5 * b[2] + 0.25 * c[2],
+            ];
+        }
+    }
+    for y in 0..h {
+        let ym = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yp = (y + 1).min(h - 1) * w;
+        for x in 0..w {
+            let a = tmp[ym + x];
+            let b = tmp[yc + x];
+            let c = tmp[yp + x];
+            dst[yc + x] = [
+                0.25 * a[0] + 0.5 * b[0] + 0.25 * c[0],
+                0.25 * a[1] + 0.5 * b[1] + 0.25 * c[1],
+                0.25 * a[2] + 0.5 * b[2] + 0.25 * c[2],
+            ];
+        }
+    }
+    dst
+}
+
+// ============================================================================
+// PRECOMPUTED 3D RAYTRACING WORLD
+// ============================================================================
+
 #[derive(Debug, Clone)]
 struct DetectorTex {
     element_id: u64,
     half_y: f64,
     half_z: f64,
-    pixels: Vec<Rgb>, // DET_TEX_RES * DET_TEX_RES
+    pixels: Vec<Rgb>,
 }
 
 impl DetectorTex {
@@ -288,6 +1016,7 @@ struct RenderElement {
     id: u64,
     frame: Frame3D,
     kind: ElementKind,
+    extrude_half_z: f64,
     bound_center: Vec3,
     bound_radius_sq: f64,
     post_bottom_z: f64,
@@ -331,20 +1060,39 @@ pub struct RaytraceWorld3D {
     beams: Vec<BeamSeg3D>,
     beams_aabb_min: Vec3,
     beams_aabb_max: Vec3,
+    pub caustic_map: CausticMap,
     pub table_z: f64,
+    pub optical_top_z: f64,
     pub table_min_x: f64,
     pub table_max_x: f64,
     pub table_min_y: f64,
     pub table_max_y: f64,
+    /// Seamless infinite photographic sweep plane for BrightStudio / Darkroom modes.
+    infinite_table: bool,
+    /// Studio directional key light vector (points toward the key light).
+    studio_key_dir: Vec3,
+    /// Anchor point (x, y) and unit normal (nx, ny) for optional studio gobo shadow divider.
+    gobo_anchor: Vec2,
+    gobo_normal: Vec2,
 }
 
 impl RaytraceWorld3D {
     pub fn build(scene: &Scene, trace3d: &TraceResult3D) -> Self {
+        Self::build_with_settings(scene, trace3d, &Render3DSettings::default())
+    }
+
+    pub fn build_with_settings(
+        scene: &Scene,
+        trace3d: &TraceResult3D,
+        settings: &Render3DSettings,
+    ) -> Self {
+        let flush = settings.backdrop.flush_on_table();
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        let mut lowest_z = 0.0_f64;
+        let mut lowest_z = f64::INFINITY;
+        let mut highest_z = f64::NEG_INFINITY;
 
         for s in &scene.sources {
             if !s.enabled {
@@ -355,21 +1103,25 @@ impl RaytraceWorld3D {
             max_x = max_x.max(f.origin.x + 20.0);
             min_y = min_y.min(f.origin.y - 20.0);
             max_y = max_y.max(f.origin.y + 20.0);
-            let r = source_housing_radius(&s.kind);
-            lowest_z = lowest_z.min(f.origin.z - r);
+            if !flush {
+                let r = source_housing_radius(&s.kind);
+                lowest_z = lowest_z.min(f.origin.z - r);
+            }
         }
         for e in &scene.elements {
             if !e.enabled {
                 continue;
             }
             let f = scene.element_frame_3d(e);
-            let r = element_bound_radius(&e.kind);
-            let hz = element_vertical_half(&e.kind);
+            let ext = scene.transform_3d(e.id).extrude_half_z;
+            let r = element_bound_radius(&e.kind, ext);
+            let hz = element_vertical_half(&e.kind, ext);
             min_x = min_x.min(f.origin.x - r);
             max_x = max_x.max(f.origin.x + r);
             min_y = min_y.min(f.origin.y - r);
             max_y = max_y.max(f.origin.y + r);
             lowest_z = lowest_z.min(f.origin.z - hz);
+            highest_z = highest_z.max(f.origin.z + hz);
         }
 
         if !min_x.is_finite() {
@@ -378,7 +1130,17 @@ impl RaytraceWorld3D {
             min_y = -80.0;
             max_y = 80.0;
         }
-        let table_z = (lowest_z - 16.0).min(-28.0);
+        if !lowest_z.is_finite() {
+            lowest_z = -24.0;
+            highest_z = 24.0;
+        }
+
+        // In BrightStudio / Darkroom modes, optics sit flush directly on the photographic tabletop!
+        let table_z = if flush {
+            lowest_z - 0.05
+        } else {
+            (lowest_z - 16.0).min(-28.0)
+        };
 
         // Pre-bake 64x64 glowing irradiance textures for all Detectors
         let mut detector_texs = Vec::new();
@@ -440,11 +1202,10 @@ impl RaytraceWorld3D {
                 continue;
             }
             let frame = scene.element_frame_3d(el);
-            let br = element_bound_radius(&el.kind) + 3.0;
-            let hz = element_vertical_half(&el.kind);
+            let ext = scene.transform_3d(el.id).extrude_half_z;
+            let br = element_bound_radius(&el.kind, ext) + 3.0;
+            let hz = element_vertical_half(&el.kind, ext);
             let det_tex_idx = detector_texs.iter().position(|d| d.element_id == el.id);
-            // If another element sits directly below this elevated element (e.g. 3D periscope upper mirror),
-            // offset the support post to the back edge so it never passes through the lower optic or vertical beam!
             let blocked_below = scene.elements.iter().enumerate().any(|(oi, other)| {
                 if oi == ei || !other.enabled {
                     return false;
@@ -466,6 +1227,7 @@ impl RaytraceWorld3D {
                 id: el.id,
                 frame,
                 kind: el.kind.clone(),
+                extrude_half_z: ext,
                 bound_center: frame.origin,
                 bound_radius_sq: br * br,
                 post_bottom_z: table_z,
@@ -486,11 +1248,9 @@ impl RaytraceWorld3D {
             let center = frame.origin - frame.ex * (0.5 * len);
             let br = r.hypot(0.5 * len) + 1.5;
             let glow_color = match src.spectrum {
-                crate::optics::elements::SpectrumMode::Visible7 => Rgb(1.0, 0.96, 0.90),
-                crate::optics::elements::SpectrumMode::FraunhoferFDC => Rgb(0.85, 0.95, 1.0),
-                crate::optics::elements::SpectrumMode::Monochromatic { lambda_nm } => {
-                    wavelength_to_linear_rgb(lambda_nm)
-                }
+                SpectrumMode::Visible7 => Rgb(1.0, 0.96, 0.90),
+                SpectrumMode::FraunhoferFDC => Rgb(0.85, 0.95, 1.0),
+                SpectrumMode::Monochromatic { lambda_nm } => wavelength_to_linear_rgb(lambda_nm),
             };
             sources.push(RenderSource {
                 id: src.id,
@@ -505,7 +1265,7 @@ impl RaytraceWorld3D {
             });
         }
 
-        // Pack volumetric 3D optical ray segments, keeping ALL bounces & wavelengths evenly represented!
+        // Pack volumetric 3D optical ray segments evenly across all bounces & wavelengths
         let primary_indices: Vec<usize> = (0..trace3d.segments.len())
             .filter(|&i| !trace3d.segments[i].is_ghost)
             .collect();
@@ -528,7 +1288,6 @@ impl RaytraceWorld3D {
                 }
             }
         } else {
-            // Evenly subsample across all primary bounces & spectral lines so exit rainbows are never dropped
             for k in 0..MAX_VOL_BEAMS {
                 let idx = (k * primary_indices.len()) / MAX_VOL_BEAMS;
                 seg_indices.push(primary_indices[idx]);
@@ -542,7 +1301,6 @@ impl RaytraceWorld3D {
             .max(1e-6);
 
         let n_beams = seg_indices.len().max(1) as f64;
-        // Scale per-ray intensity smoothly so single lasers glow crisply while dense 37-ray cones stay sharp & colorful
         let density_norm = (8.5 / n_beams.sqrt()).clamp(0.18, 1.35);
 
         let mut beams = Vec::with_capacity(seg_indices.len());
@@ -582,8 +1340,47 @@ impl RaytraceWorld3D {
             });
         }
 
-        let pad_xy = 68.0;
-        Self {
+        // Tight high-res bounds for the 1024x1024 caustic photon map; in BrightStudio / Darkroom,
+        // the rendered tabletop plane itself extends seamlessly as an infinite photographic sweep!
+        let pad_xy = if flush { 220.0 } else { 68.0 };
+        let table_min_x = min_x - pad_xy;
+        let table_max_x = max_x + pad_xy;
+        let table_min_y = min_y - pad_xy;
+        let table_max_y = max_y + pad_xy;
+
+        // Anchor dramatic studio gobo split shadow at the primary prism or first element
+        let primary_el_pos = scene
+            .elements
+            .iter()
+            .find(|e| e.enabled && matches!(e.kind, ElementKind::Prism { .. }))
+            .or_else(|| scene.elements.iter().find(|e| e.enabled))
+            .map(|e| e.position)
+            .unwrap_or(Vec2::ZERO);
+
+        // Align studio key light & gobo shadow edge with top-right studio beams (e.g. Studio Crystal Prism),
+        // or use classic diagonal studio lighting for horizontal left-to-right optical benches.
+        let primary_src_dir = scene
+            .sources
+            .iter()
+            .find(|s| s.enabled)
+            .map(|s| {
+                let (sn, cs) = s.angle_deg.to_radians().sin_cos();
+                Vec2::new(cs, sn)
+            });
+        let (studio_key_dir, gobo_normal, gobo_anchor) = match primary_src_dir {
+            Some(d) if d.x < -0.15 && d.y < -0.15 => {
+                let gn = Vec2::new(-d.y, d.x).normalized();
+                let kd = Vec3::new(-d.x, -d.y, 0.72).normalized();
+                (kd, gn, primary_el_pos + gn * 14.5)
+            }
+            _ => {
+                let gn = Vec2::new(0.70, -0.714).normalized();
+                let kd = Vec3::new(-0.36, 0.28, 0.89).normalized();
+                (kd, gn, primary_el_pos)
+            }
+        };
+
+        let mut world = Self {
             ambient: scene.settings.ambient,
             elements,
             sources,
@@ -591,18 +1388,30 @@ impl RaytraceWorld3D {
             beams,
             beams_aabb_min,
             beams_aabb_max,
+            caustic_map: CausticMap::empty(table_min_x, table_max_x, table_min_y, table_max_y),
             table_z,
-            table_min_x: min_x - pad_xy,
-            table_max_x: max_x + pad_xy,
-            table_min_y: min_y - pad_xy,
-            table_max_y: max_y + pad_xy,
+            optical_top_z: highest_z,
+            table_min_x,
+            table_max_x,
+            table_min_y,
+            table_max_y,
+            infinite_table: flush,
+            studio_key_dir,
+            gobo_anchor,
+            gobo_normal,
+        };
+
+        if settings.caustics_enabled && settings.backdrop.has_table() {
+            world.caustic_map = CausticMap::build(scene, &world, settings.caustic_photons);
         }
+
+        world
     }
 
     /// Exact 3D raycast picking to select an optical element or source by clicking in the 3D viewport.
     pub fn pick(&self, cam: &Camera3D, u: f64, v: f64, aspect: f64) -> Option<Picked3D> {
         let (ro, rd) = cam.generate_ray(u, v, aspect);
-        let hit = self.intersect_scene(ro, rd, false, false)?;
+        let hit = self.intersect_scene(ro, rd, false, false, true)?;
         match hit.mat {
             CamMat::SourceBody { id, .. } | CamMat::SourceLens { id, .. } => {
                 Some(Picked3D::Source(id))
@@ -628,7 +1437,7 @@ fn source_housing_radius(kind: &SourceKind) -> f64 {
     }
 }
 
-fn element_bound_radius(kind: &ElementKind) -> f64 {
+fn element_bound_radius(kind: &ElementKind, extrude_half_z: f64) -> f64 {
     match *kind {
         ElementKind::Mirror { half_height, .. } => half_height.max(4.0) * 1.18,
         ElementKind::ThickLens {
@@ -643,7 +1452,7 @@ fn element_bound_radius(kind: &ElementKind) -> f64 {
             ..
         } => half_height.hypot((t1 + t2) * 0.65).max(5.0) * 1.12,
         ElementKind::Prism { side_length, .. } => {
-            let hz = prism_half_z(side_length);
+            let hz = prism_half_z_eff(side_length, extrude_half_z);
             (side_length * 0.72).hypot(hz)
         }
         ElementKind::Aperture {
@@ -658,7 +1467,7 @@ fn element_bound_radius(kind: &ElementKind) -> f64 {
     }
 }
 
-fn element_vertical_half(kind: &ElementKind) -> f64 {
+fn element_vertical_half(kind: &ElementKind, extrude_half_z: f64) -> f64 {
     match *kind {
         ElementKind::Mirror { half_height, .. }
         | ElementKind::ThickLens { half_height, .. }
@@ -667,7 +1476,7 @@ fn element_vertical_half(kind: &ElementKind) -> f64 {
         ElementKind::Aperture {
             outer_half_height, ..
         } => outer_half_height.max(4.0),
-        ElementKind::Prism { side_length, .. } => prism_half_z(side_length),
+        ElementKind::Prism { side_length, .. } => prism_half_z_eff(side_length, extrude_half_z),
         ElementKind::BeamSplitter { half_height, .. }
         | ElementKind::Grating { half_height, .. }
         | ElementKind::Detector { half_height } => plate_half_z(half_height),
@@ -675,7 +1484,7 @@ fn element_vertical_half(kind: &ElementKind) -> f64 {
 }
 
 // ============================================================================
-// REAL PER-PIXEL MULTI-THREADED 3D RAYTRACER (std::thread::scope)
+// PROGRESSIVE STOCHASTIC SPECTRAL PATH TRACER + HDR OPTICAL BLOOM
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
@@ -685,6 +1494,7 @@ enum CamMat {
         side_a: Material,
         side_b: Material,
         coating: Coating,
+        bevel_highlight: f64,
     },
     MirrorFront {
         id: u64,
@@ -740,22 +1550,32 @@ struct CamHit {
     mat: CamMat,
 }
 
-/// Render a real raytraced 3D RGBA8 buffer using parallel CPU threads (`std::thread::scope`).
-pub fn render_raytraced_rgba(
+/// Accumulate one stochastic spectral path-tracing sample pass (`sample_idx = 0, 1, 2, ...`) into `accum_hdr`.
+/// When `hq == false` (interactive draft), skips expensive jitter/spectral split for 60 FPS orbiting.
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_raytrace_pass(
     world: &RaytraceWorld3D,
     cam: &Camera3D,
     settings: &Render3DSettings,
     width: u32,
     height: u32,
+    sample_idx: u32,
     hq: bool,
-) -> Vec<u8> {
+    accum_hdr: &mut [[f32; 3]],
+) {
     let w = width.max(16) as usize;
     let h = height.max(16) as usize;
-    let mut out = vec![0u8; w * h * 4];
+    debug_assert_eq!(accum_hdr.len(), w * h);
     let aspect = w as f64 / h as f64;
     let (eye, forward, right, up) = cam.basis();
     let half_h = (cam.fov_y_deg.to_radians() * 0.5).tan();
     let half_w = half_h * aspect;
+    let focus_dist = (cam.target - eye).norm().max(15.0);
+    let dof_r = if hq {
+        (settings.dof_aperture_mm as f64 * 0.5).clamp(0.0, 25.0)
+    } else {
+        0.0
+    };
 
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -764,53 +1584,176 @@ pub fn render_raytraced_rgba(
         .min(h);
     let rows_per_chunk = h.div_ceil(n_threads);
     let max_bounces = if hq {
-        settings.max_camera_bounces.clamp(2, 8)
+        settings.max_camera_bounces.clamp(2, 12)
     } else {
         settings.max_camera_bounces.clamp(2, 4)
     };
-    let use_dispersion = hq && settings.chromatic_glass;
+    let use_spectral = hq && settings.spectral_rt && settings.chromatic_glass;
+    let use_rgb_disp = hq && !settings.spectral_rt && settings.chromatic_glass;
 
     std::thread::scope(|s| {
-        for (chunk_idx, chunk) in out.chunks_mut(rows_per_chunk * w * 4).enumerate() {
+        for (chunk_idx, chunk) in accum_hdr.chunks_mut(rows_per_chunk * w).enumerate() {
             let y_start = chunk_idx * rows_per_chunk;
             s.spawn(move || {
-                let rows_here = chunk.len() / (w * 4);
+                let rows_here = chunk.len() / w;
                 for dy in 0..rows_here {
                     let py = y_start + dy;
-                    let v = (py as f64 + 0.5) / (h as f64);
-                    let sy = (1.0 - 2.0 * v) * half_h;
-                    let row_off = dy * w * 4;
+                    let row_off = dy * w;
                     for px in 0..w {
-                        let u = (px as f64 + 0.5) / (w as f64);
+                        let pix_hash = ((px as u64).wrapping_mul(73856093))
+                            ^ ((py as u64).wrapping_mul(19349663))
+                            ^ ((sample_idx as u64).wrapping_mul(83492791));
+                        let mut rng = FastRng::new(pix_hash);
+
+                        let (jx, jy) = if hq && sample_idx > 0 {
+                            let sx = (((px as u64 * 2654435761) ^ (py as u64 * 2246822519))
+                                & 0xFFFF) as f64
+                                / 65536.0;
+                            let sy = (((px as u64 * 3266489917) ^ (py as u64 * 668265263))
+                                & 0xFFFF) as f64
+                                / 65536.0;
+                            r2_sample(sample_idx, sx, sy)
+                        } else {
+                            (0.5, 0.5)
+                        };
+
+                        let u = (px as f64 + jx) / (w as f64);
+                        let v = (py as f64 + jy) / (h as f64);
                         let sx = (2.0 * u - 1.0) * half_w;
-                        let rd = (forward + right * sx + up * sy).normalized();
+                        let sy = (1.0 - 2.0 * v) * half_h;
+                        let mut ro = eye;
+                        let mut rd = (forward + right * sx + up * sy).normalized();
+
+                        // Optional physical thin-lens macro Depth-of-Field bokeh
+                        if dof_r > 0.05 && sample_idx > 0 {
+                            let focal_pt = eye + rd * (focus_dist / rd.dot(forward).max(0.1));
+                            let r_disk = dof_r * rng.next_f64().sqrt();
+                            let theta = rng.next_f64() * std::f64::consts::TAU;
+                            ro = eye + right * (r_disk * theta.cos()) + up * (r_disk * theta.sin());
+                            rd = (focal_pt - ro).normalized();
+                        }
 
                         let col = trace_cam_ray(
                             world,
-                            eye,
+                            ro,
                             rd,
                             world.ambient,
                             settings,
                             0,
                             max_bounces,
-                            use_dispersion,
+                            use_spectral,
+                            use_rgb_disp,
                             None,
+                            hq,
+                            &mut rng,
                         );
-                        let idx = row_off + px * 4;
-                        chunk[idx] = linear_to_srgb_u8(col.0);
-                        chunk[idx + 1] = linear_to_srgb_u8(col.1);
-                        chunk[idx + 2] = linear_to_srgb_u8(col.2);
-                        chunk[idx + 3] = 255;
+                        let slot = &mut chunk[row_off + px];
+                        if sample_idx == 0 {
+                            *slot = [col.0 as f32, col.1 as f32, col.2 as f32];
+                        } else {
+                            slot[0] += col.0 as f32;
+                            slot[1] += col.1 as f32;
+                            slot[2] += col.2 as f32;
+                        }
                     }
                 }
             });
         }
     });
+}
 
+/// Tone-map an accumulated HDR buffer (`accum_hdr / samples`) with optional separable physical HDR optical bloom.
+pub fn resolve_hdr_to_rgba(
+    accum_hdr: &[[f32; 3]],
+    width: u32,
+    height: u32,
+    samples: u32,
+    settings: &Render3DSettings,
+) -> Vec<u8> {
+    let w = width.max(16) as usize;
+    let h = height.max(16) as usize;
+    let inv_s = 1.0 / (samples.max(1) as f32);
+    let exp = settings.exposure.clamp(0.15, 5.0);
+    let bloom = settings.bloom_strength.clamp(0.0, 1.5);
+
+    let bloom_buf: Option<(usize, usize, Vec<[f32; 3]>)> = if bloom > 0.01 && w >= 64 && h >= 64 {
+        // Half-res separable Gaussian HDR bloom on bright highlights & caustics (~1.5 ms!)
+        let bw = (w / 2).max(16);
+        let bh = (h / 2).max(16);
+        let mut bright = vec![[0.0_f32; 3]; bw * bh];
+        for by in 0..bh {
+            let sy = (by * 2).min(h - 1);
+            for bx in 0..bw {
+                let sx = (bx * 2).min(w - 1);
+                let p = accum_hdr[sy * w + sx];
+                let r = p[0] * inv_s * exp;
+                let g = p[1] * inv_s * exp;
+                let b = p[2] * inv_s * exp;
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let knee = ((lum - 0.72) / (lum + 0.55)).max(0.0);
+                if knee > 0.0 {
+                    bright[by * bw + bx] = [r * knee, g * knee, b * knee];
+                }
+            }
+        }
+        // 3 cascaded separable passes give a wide silky photographic bloom glow
+        let b1 = blur_rgb_grid_3x3(&bright, bw, bh);
+        let b2 = blur_rgb_grid_3x3(&b1, bw, bh);
+        let b3 = blur_rgb_grid_3x3(&b2, bw, bh);
+        Some((bw, bh, b3))
+    } else {
+        None
+    };
+
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let p = accum_hdr[row + x];
+            let mut r = (p[0] * inv_s * exp) as f64;
+            let mut g = (p[1] * inv_s * exp) as f64;
+            let mut b = (p[2] * inv_s * exp) as f64;
+            if let Some((bw, bh, ref bbuf)) = bloom_buf {
+                let bx = (x / 2).min(bw - 1);
+                let by = (y / 2).min(bh - 1);
+                let bp = bbuf[by * bw + bx];
+                let bm = bloom as f64;
+                r += bp[0] as f64 * bm;
+                g += bp[1] as f64 * bm;
+                b += bp[2] as f64 * bm;
+            }
+            let idx = (row + x) * 4;
+            out[idx] = linear_to_srgb_u8(r);
+            out[idx + 1] = linear_to_srgb_u8(g);
+            out[idx + 2] = linear_to_srgb_u8(b);
+            out[idx + 3] = 255;
+        }
+    }
     out
 }
 
-/// Render a standalone high-quality 3D raytraced PNG byte buffer (for GUI Export & CLI `--3d`).
+/// Convenience single-call RGBA renderer (`1 spp` for draft or `settings.target_spp` for HQ).
+pub fn render_raytraced_rgba(
+    world: &RaytraceWorld3D,
+    cam: &Camera3D,
+    settings: &Render3DSettings,
+    width: u32,
+    height: u32,
+    hq: bool,
+) -> Vec<u8> {
+    let spp = if hq {
+        settings.target_spp.clamp(1, 256)
+    } else {
+        1
+    };
+    let mut accum = vec![[0.0_f32; 3]; (width.max(16) as usize) * (height.max(16) as usize)];
+    for s in 0..spp {
+        accumulate_raytrace_pass(world, cam, settings, width, height, s, hq, &mut accum);
+    }
+    resolve_hdr_to_rgba(&accum, width, height, spp, settings)
+}
+
+/// Render a standalone high-quality 3D spectral path-traced PNG byte buffer (for GUI Export & CLI `--3d`).
 pub fn render_scene_3d_png(
     scene: &Scene,
     trace3d: &TraceResult3D,
@@ -819,7 +1762,7 @@ pub fn render_scene_3d_png(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
-    let world = RaytraceWorld3D::build(scene, trace3d);
+    let world = RaytraceWorld3D::build_with_settings(scene, trace3d, settings);
     let rgba = render_raytraced_rgba(&world, cam, settings, width, height, true);
     let img = RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| "Failed to assemble 3D RGBA image".to_string())?;
@@ -838,13 +1781,18 @@ fn trace_cam_ray(
     settings: &Render3DSettings,
     depth: u32,
     max_depth: u32,
-    allow_dispersion: bool,
+    use_spectral: bool,
+    use_rgb_disp: bool,
     mono_lambda_nm: Option<f64>,
+    hq: bool,
+    rng: &mut FastRng,
 ) -> Rgb {
-    let hit = world.intersect_scene(ro, rd, settings.show_bench_table, settings.show_bench_table);
+    let show_table = settings.show_bench_table && settings.backdrop.has_table();
+    let show_posts = show_table && !settings.backdrop.flush_on_table();
+    let hit = world.intersect_scene(ro, rd, show_table, show_posts, settings.show_emitters);
     let t_max = hit.map(|h| h.t).unwrap_or(1400.0);
 
-    // Volumetric 3D optical laser beam glow along [0, t_max] (even inside reflections & refractions!)
+    // Volumetric 3D optical laser beam glow along [0, t_max] (visible directly, in mirrors, & inside glass!)
     let beam_glow = if settings.show_beams && depth <= 2 {
         eval_volumetric_beams(world, ro, rd, t_max, settings.beam_brightness as f64)
     } else {
@@ -852,12 +1800,12 @@ fn trace_cam_ray(
     };
 
     let Some(hit) = hit else {
-        return sample_studio_env(rd).add(beam_glow);
+        return sample_studio_env(rd, settings.backdrop).add(beam_glow);
     };
 
-    // Subtle physical Beer-Lambert tint for rays traveling inside solid optical glass
+    // Subtle physical Beer-Lambert tint for rays traveling inside optical glass
     let medium_atten = if medium != world.ambient {
-        let tint = glass_absorption(medium);
+        let tint = glass_absorption(medium, settings.backdrop);
         Rgb(
             (-tint.0 * hit.t).exp(),
             (-tint.1 * hit.t).exp(),
@@ -872,24 +1820,28 @@ fn trace_cam_ray(
             side_a,
             side_b,
             coating,
+            bevel_highlight,
             ..
         } => {
             if depth >= max_depth {
-                sample_studio_env(rd)
+                sample_studio_env(rd, settings.backdrop)
             } else {
                 shade_glass(
                     world,
-                    ro,
                     rd,
                     &hit,
                     side_a,
                     side_b,
                     coating,
+                    bevel_highlight,
                     settings,
                     depth,
                     max_depth,
-                    allow_dispersion,
+                    use_spectral,
+                    use_rgb_disp,
                     mono_lambda_nm,
+                    hq,
+                    rng,
                 )
             }
         }
@@ -907,14 +1859,17 @@ fn trace_cam_ray(
                     depth + 1,
                     max_depth,
                     false,
+                    false,
                     mono_lambda_nm,
+                    hq,
+                    rng,
                 )
             } else {
-                sample_studio_env(r_dir)
+                sample_studio_env(r_dir, settings.backdrop)
             };
             let fresnel = 0.86 + 0.14 * (1.0 - (-rd.dot(n)).clamp(0.0, 1.0)).powi(5);
-            let mirror_tint = Rgb(0.93, 0.96, 1.0);
-            let spec_hi = studio_specular(n, rd, 180.0).scale(0.55);
+            let mirror_tint = Rgb(0.95, 0.97, 1.0);
+            let spec_hi = studio_specular(n, rd, 180.0, settings.backdrop).scale(0.55);
             refl_col
                 .mul(mirror_tint)
                 .scale(reflectivity.clamp(0.15, 0.99) * fresnel)
@@ -923,7 +1878,18 @@ fn trace_cam_ray(
 
         CamMat::RimMetal { .. } => {
             let n = face_forward(hit.normal, rd);
-            shade_anodized_metal(world, hit.pos, n, rd, Rgb(0.13, 0.16, 0.21), 0.35, 64.0)
+            shade_anodized_metal(
+                world,
+                hit.pos,
+                n,
+                rd,
+                Rgb(0.13, 0.16, 0.21),
+                0.35,
+                64.0,
+                settings.backdrop,
+                hq,
+                rng,
+            )
         }
 
         CamMat::BeamSplitter {
@@ -946,7 +1912,10 @@ fn trace_cam_ray(
                         depth + 1,
                         max_depth,
                         false,
+                        false,
                         mono_lambda_nm,
+                        hq,
+                        rng,
                     ),
                     trace_cam_ray(
                         world,
@@ -957,17 +1926,23 @@ fn trace_cam_ray(
                         depth + 1,
                         max_depth,
                         false,
+                        false,
                         mono_lambda_nm,
+                        hq,
+                        rng,
                     ),
                 )
             } else {
-                (sample_studio_env(r_dir), sample_studio_env(rd))
+                (
+                    sample_studio_env(r_dir, settings.backdrop),
+                    sample_studio_env(rd, settings.backdrop),
+                )
             };
             let dichroic = Rgb(0.08, 0.30, 0.44).scale(0.22 + frame_mix);
             c_r.scale(refl * 0.88)
                 .add(c_t.scale((1.0 - refl) * 0.92))
                 .add(dichroic)
-                .add(studio_specular(n, rd, 120.0).scale(0.45))
+                .add(studio_specular(n, rd, 120.0, settings.backdrop).scale(0.45))
         }
 
         CamMat::DetectorFace {
@@ -997,6 +1972,9 @@ fn trace_cam_ray(
                     Rgb(0.020, 0.030, 0.036),
                     0.18,
                     36.0,
+                    settings.backdrop,
+                    hq,
+                    rng,
                 );
                 silicon.add(cross).add(spot.scale(1.65))
             }
@@ -1004,7 +1982,18 @@ fn trace_cam_ray(
 
         CamMat::ApertureBaffle { .. } => {
             let n = face_forward(hit.normal, rd);
-            shade_anodized_metal(world, hit.pos, n, rd, Rgb(0.045, 0.052, 0.068), 0.16, 28.0)
+            shade_anodized_metal(
+                world,
+                hit.pos,
+                n,
+                rd,
+                Rgb(0.045, 0.052, 0.068),
+                0.16,
+                28.0,
+                settings.backdrop,
+                hq,
+                rng,
+            )
         }
 
         CamMat::GratingFace {
@@ -1023,12 +2012,14 @@ fn trace_cam_ray(
                     depth + 1,
                     max_depth,
                     false,
+                    false,
                     mono_lambda_nm,
+                    hq,
+                    rng,
                 )
             } else {
-                sample_studio_env(rd)
+                sample_studio_env(rd, settings.backdrop)
             };
-            // Subtle iridescent diffraction rainbow sheen across ruled grooves
             let view_sin = rd.dot(disp_world).abs();
             let lam_irid = 430.0 + (view_sin * 260.0 + (local_y * 2.5).sin().abs() * 35.0);
             let irid = wavelength_to_linear_rgb(lam_irid.clamp(400.0, 690.0));
@@ -1036,7 +2027,7 @@ fn trace_cam_ray(
             trans
                 .scale(0.58)
                 .add(irid.scale(0.28 * groove))
-                .add(studio_specular(n, rd, 90.0).scale(0.45))
+                .add(studio_specular(n, rd, 90.0, settings.backdrop).scale(0.45))
         }
 
         CamMat::WaveplateFace {
@@ -1057,10 +2048,13 @@ fn trace_cam_ray(
                     depth + 1,
                     max_depth,
                     false,
+                    false,
                     mono_lambda_nm,
+                    hq,
+                    rng,
                 )
             } else {
-                sample_studio_env(rd)
+                sample_studio_env(rd, settings.backdrop)
             };
             let (s, c) = axis_deg.to_radians().sin_cos();
             let perp = (-local_y * s + local_z * c).abs();
@@ -1077,22 +2071,44 @@ fn trace_cam_ray(
             trans
                 .scale(0.72)
                 .add(tint.scale(0.18 + line))
-                .add(studio_specular(n, rd, 110.0).scale(0.40))
+                .add(studio_specular(n, rd, 110.0, settings.backdrop).scale(0.40))
         }
 
         CamMat::SourceBody { .. } => {
             let n = face_forward(hit.normal, rd);
-            shade_anodized_metal(world, hit.pos, n, rd, Rgb(0.08, 0.10, 0.14), 0.45, 72.0)
+            shade_anodized_metal(
+                world,
+                hit.pos,
+                n,
+                rd,
+                Rgb(0.08, 0.10, 0.14),
+                0.45,
+                72.0,
+                settings.backdrop,
+                hq,
+                rng,
+            )
         }
 
         CamMat::SourceLens { color, .. } => color.scale(2.1),
 
         CamMat::PostMetal => {
             let n = face_forward(hit.normal, rd);
-            shade_anodized_metal(world, hit.pos, n, rd, Rgb(0.20, 0.24, 0.30), 0.55, 84.0)
+            shade_anodized_metal(
+                world,
+                hit.pos,
+                n,
+                rd,
+                Rgb(0.20, 0.24, 0.30),
+                0.55,
+                84.0,
+                settings.backdrop,
+                hq,
+                rng,
+            )
         }
 
-        CamMat::BenchTable => shade_breadboard_table(
+        CamMat::BenchTable => shade_table_surface(
             world,
             &hit,
             rd,
@@ -1101,6 +2117,8 @@ fn trace_cam_ray(
             depth,
             max_depth,
             mono_lambda_nm,
+            hq,
+            rng,
         ),
     };
 
@@ -1110,17 +2128,20 @@ fn trace_cam_ray(
 #[allow(clippy::too_many_arguments)]
 fn shade_glass(
     world: &RaytraceWorld3D,
-    _ro: Vec3,
     rd: Vec3,
     hit: &CamHit,
     side_a: Material,
     side_b: Material,
     coating: Coating,
+    bevel_highlight: f64,
     settings: &Render3DSettings,
     depth: u32,
     max_depth: u32,
-    allow_dispersion: bool,
+    use_spectral: bool,
+    use_rgb_disp: bool,
     mono_lambda_nm: Option<f64>,
+    hq: bool,
+    rng: &mut FastRng,
 ) -> Rgb {
     let entering_a = rd.dot(hit.normal) < 0.0;
     let (mat_in, mat_out, n_face) = if entering_a {
@@ -1129,8 +2150,40 @@ fn shade_glass(
         (side_a, side_b, -hit.normal)
     };
 
-    // Real chromatic R/G/B Sellmeier dispersion on primary glass hits in HQ mode!
-    if allow_dispersion && mono_lambda_nm.is_none() && depth == 0 {
+    // Continuous 390-700 nm Hero-Wavelength Spectral Path Tracing on primary glass hit!
+    if use_spectral && mono_lambda_nm.is_none() && depth == 0 {
+        // 5 stratified continuous spectral bands in HQ (3 in draft) -> silky-smooth dispersion inside crystal glass!
+        let n_bands = if hq { 5 } else { 3 };
+        let inv_n = 1.0 / n_bands as f64;
+        let span = 300.0 * inv_n;
+        let mut acc = Rgb::ZERO;
+        for bi in 0..n_bands {
+            let lo = 395.0 + bi as f64 * span;
+            let lam = lo + rng.next_f64() * span;
+            let w_spec = Rgb::from_arr(spectral_cie_rgb(lam)).scale(inv_n);
+            let c = shade_glass_single_lambda(
+                world,
+                rd,
+                hit,
+                mat_in,
+                mat_out,
+                n_face,
+                coating,
+                bevel_highlight,
+                settings,
+                depth,
+                max_depth,
+                lam,
+                hq,
+                rng,
+            );
+            acc = acc.add(c.mul(w_spec));
+        }
+        return acc;
+    }
+
+    // Legacy discrete 3-channel F-e-C RGB dispersion mode
+    if use_rgb_disp && mono_lambda_nm.is_none() && depth == 0 {
         let mut out = [0.0_f64; 3];
         let lambdas = [LAMBDA_C, LAMBDA_E, LAMBDA_F];
         for (ch, &lam) in lambdas.iter().enumerate() {
@@ -1142,10 +2195,13 @@ fn shade_glass(
                 mat_out,
                 n_face,
                 coating,
+                bevel_highlight,
                 settings,
                 depth,
                 max_depth,
                 lam,
+                hq,
+                rng,
             );
             out[ch] = match ch {
                 0 => c.0,
@@ -1158,7 +2214,20 @@ fn shade_glass(
 
     let lam = mono_lambda_nm.unwrap_or(LAMBDA_D);
     shade_glass_single_lambda(
-        world, rd, hit, mat_in, mat_out, n_face, coating, settings, depth, max_depth, lam,
+        world,
+        rd,
+        hit,
+        mat_in,
+        mat_out,
+        n_face,
+        coating,
+        bevel_highlight,
+        settings,
+        depth,
+        max_depth,
+        lam,
+        hq,
+        rng,
     )
 }
 
@@ -1171,19 +2240,34 @@ fn shade_glass_single_lambda(
     mat_out: Material,
     n_face: Vec3,
     coating: Coating,
+    bevel_highlight: f64,
     settings: &Render3DSettings,
     depth: u32,
     max_depth: u32,
     lambda_nm: f64,
+    hq: bool,
+    rng: &mut FastRng,
 ) -> Rgb {
     let n1 = mat_in.refractive_index(lambda_nm);
     let n2 = mat_out.refractive_index(lambda_nm);
     let cos_i = (-rd.dot(n_face)).clamp(0.0, 1.0);
     let (rs, rp, cos_t_opt, _) = fresnel_full(n1, n2, cos_i);
     let r_dir = rd.reflect(n_face).normalized();
+    let bevel_spec = if bevel_highlight > 0.0 {
+        let base_s = studio_specular(n_face, rd, 90.0, settings.backdrop);
+        let rim = if settings.backdrop == StudioBackdrop::BrightStudio {
+            // Crisp ground-glass chamfer glint with subtle dark specular edge contrast
+            Rgb(0.55, 0.58, 0.62)
+        } else {
+            Rgb(0.45, 0.62, 0.78)
+        };
+        base_s.add(rim).scale(bevel_highlight * 0.45)
+    } else {
+        Rgb::ZERO
+    };
 
     let Some(cos_t) = cos_t_opt else {
-        // Real Total Internal Reflection inside solid glass (prisms, steep lens edges!)
+        // Real Total Internal Reflection inside solid crystal glass (mirrors floor caustics & studio light!)
         let tir_col = trace_cam_ray(
             world,
             hit.pos + r_dir * 1e-4,
@@ -1193,38 +2277,63 @@ fn shade_glass_single_lambda(
             depth + 1,
             max_depth,
             false,
+            false,
             Some(lambda_nm),
+            hq,
+            rng,
         );
-        return tir_col.mul(Rgb(0.95, 0.98, 1.0));
+        return tir_col.mul(Rgb(0.97, 0.985, 1.0)).add(bevel_spec);
     };
 
-    let fresnel_r = (0.5 * (rs + rp)).clamp(0.03, 0.96);
-    let ar_tint = match coating {
-        Coating::IdealAR => Rgb(0.05, 0.22, 0.24).scale((1.0 - cos_i).powi(3) * 0.45),
-        Coating::ResidualAR { .. } => Rgb(0.14, 0.12, 0.28).scale((1.0 - cos_i).powi(3) * 0.40),
-        Coating::Uncoated => Rgb::ZERO,
-    };
-
-    // Keep subtle specular edge definition even on AR-coated glass so 3D lens curvature reads clearly
+    let fresnel_r = (0.5 * (rs + rp)).clamp(0.02, 0.98);
     let vis_r = match coating {
-        Coating::Uncoated => fresnel_r.max(0.06),
-        Coating::IdealAR | Coating::ResidualAR { .. } => (fresnel_r * 0.55).max(0.045),
+        Coating::Uncoated => fresnel_r.max(0.045),
+        Coating::IdealAR | Coating::ResidualAR { .. } => (fresnel_r * 0.55).max(0.04),
     };
     let eta = n1 / n2;
     let t_dir = (rd * eta + n_face * (eta * cos_i - cos_t)).normalized();
 
-    let refr_col = trace_cam_ray(
-        world,
-        hit.pos + t_dir * 1e-4,
-        t_dir,
-        mat_out,
-        settings,
-        depth + 1,
-        max_depth,
-        false,
-        Some(lambda_nm),
-    );
-    let refl_col = if depth + 1 < max_depth {
+    // Split reflection + refraction deterministically up to depth <= 4 (eliminates 100% of colored
+    // Fresnel speckle noise inside crystal prisms!), importance-sampling only very deep bounces >= 5.
+    let base_col = if depth <= 4 || !hq {
+        let refr_col = if (1.0 - vis_r) > 0.012 {
+            trace_cam_ray(
+                world,
+                hit.pos + t_dir * 1e-4,
+                t_dir,
+                mat_out,
+                settings,
+                depth + 1,
+                max_depth,
+                false,
+                false,
+                Some(lambda_nm),
+                hq,
+                rng,
+            )
+        } else {
+            Rgb::ZERO
+        };
+        let refl_col = if depth + 1 < max_depth && (depth <= 2 || vis_r > 0.035) {
+            trace_cam_ray(
+                world,
+                hit.pos + r_dir * 1e-4,
+                r_dir,
+                mat_in,
+                settings,
+                depth + 1,
+                max_depth,
+                false,
+                false,
+                Some(lambda_nm),
+                hq,
+                rng,
+            )
+        } else {
+            sample_studio_env(r_dir, settings.backdrop)
+        };
+        refr_col.scale(1.0 - vis_r).add(refl_col.scale(vis_r))
+    } else if rng.next_f64() < vis_r {
         trace_cam_ray(
             world,
             hit.pos + r_dir * 1e-4,
@@ -1234,24 +2343,48 @@ fn shade_glass_single_lambda(
             depth + 1,
             max_depth,
             false,
+            false,
             Some(lambda_nm),
+            hq,
+            rng,
         )
     } else {
-        sample_studio_env(r_dir)
+        trace_cam_ray(
+            world,
+            hit.pos + t_dir * 1e-4,
+            t_dir,
+            mat_out,
+            settings,
+            depth + 1,
+            max_depth,
+            false,
+            false,
+            Some(lambda_nm),
+            hq,
+            rng,
+        )
     };
 
-    let rim_glow = glass_edge_tint(mat_out, mat_in).scale((1.0 - cos_i).powi(3) * 0.42);
-    let spec = studio_specular(n_face, rd, 220.0).scale(0.55);
-    refr_col
-        .scale(1.0 - vis_r)
-        .add(refl_col.scale(vis_r))
+    let ar_tint = match coating {
+        Coating::IdealAR => Rgb(0.04, 0.20, 0.22).scale((1.0 - cos_i).powi(3) * 0.35),
+        Coating::ResidualAR { .. } => Rgb(0.12, 0.10, 0.24).scale((1.0 - cos_i).powi(3) * 0.32),
+        Coating::Uncoated => Rgb::ZERO,
+    };
+    let rim_glow = if settings.backdrop == StudioBackdrop::BrightStudio {
+        Rgb::ZERO
+    } else {
+        glass_edge_tint(mat_out, mat_in).scale((1.0 - cos_i).powi(3) * 0.32)
+    };
+    let spec = studio_specular(n_face, rd, 260.0, settings.backdrop).scale(0.45);
+    base_col
         .add(rim_glow)
         .add(ar_tint)
         .add(spec)
+        .add(bevel_spec)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shade_breadboard_table(
+fn shade_table_surface(
     world: &RaytraceWorld3D,
     hit: &CamHit,
     rd: Vec3,
@@ -1260,44 +2393,217 @@ fn shade_breadboard_table(
     depth: u32,
     max_depth: u32,
     mono_lambda_nm: Option<f64>,
+    hq: bool,
+    rng: &mut FastRng,
 ) -> Rgb {
     let p = hit.pos;
     let n = Vec3::Z;
-    let edge_x = (p.x - world.table_min_x).min(world.table_max_x - p.x);
-    let edge_y = (p.y - world.table_min_y).min(world.table_max_y - p.y);
-    let edge = edge_x.min(edge_y);
 
-    // Authentic 25 mm metric M6 optical breadboard grid + countersunk holes
-    let pitch = 25.0;
-    let gx = ((p.x / pitch).rem_euclid(1.0) - 0.5) * pitch;
-    let gy = ((p.y / pitch).rem_euclid(1.0) - 0.5) * pitch;
-    let hole_r = gx.hypot(gy);
+    // Sample real continuous-spectrum photon-mapped caustics at EVERY recursion depth
+    // (so rainbow caustics on the floor ALSO reflect & refract up inside the glass prism!)
+    let photon_caustic = if settings.caustics_enabled {
+        world.caustic_map.sample(p.x, p.y)
+    } else {
+        Rgb::ZERO
+    };
 
-    let mut base = Rgb(0.026, 0.034, 0.048);
-    if edge < 2.2 {
-        base = Rgb(0.09, 0.14, 0.20);
-    } else if hole_r < 2.2 {
-        // Dark threaded M6 hole recess
-        base = Rgb(0.005, 0.007, 0.011);
-    } else if hole_r < 3.0 {
-        // Metallic countersunk chamfer ring
-        base = Rgb(0.070, 0.088, 0.115);
-    } else if gx.abs() < 0.25 || gy.abs() < 0.25 {
-        base = Rgb(0.036, 0.048, 0.068);
+    match settings.backdrop {
+        StudioBackdrop::BrightStudio => {
+            // High-key matte photographic studio paper sweep + dramatic velvet-black gobo split shadow!
+            let base = Rgb(0.86, 0.87, 0.89);
+
+            // Crisp studio spotlight shadow aligned with the primary optical collimator
+            let mut key_dir = world.studio_key_dir;
+            if hq {
+                let jx = (rng.next_f64() - 0.5) * 0.020;
+                let jy = (rng.next_f64() - 0.5) * 0.020;
+                key_dir = (key_dir + Vec3::new(jx, jy, 0.0)).normalized();
+            }
+            let obj_shadow = match world.intersect_scene(
+                p + n * 0.08,
+                key_dir,
+                false,
+                false,
+                settings.show_emitters,
+            ) {
+                Some(sh_hit) => match sh_hit.mat {
+                    // Crystal glass casts a deep crisp charcoal outline with subtle refractive sheen
+                    CamMat::OpticalGlass { .. } => {
+                        let ndl = sh_hit.normal.dot(key_dir).abs().clamp(0.0, 1.0);
+                        0.008 + 0.042 * ndl.powi(4)
+                    }
+                    _ => 0.012,
+                },
+                None => 1.0,
+            };
+
+            // Studio dramatic diagonal gobo barn-door shadow divider (matches reference photography!)
+            let gobo_vis = if settings.gobo_shadow {
+                let signed_d = (p.x - world.gobo_anchor.x) * world.gobo_normal.x
+                    + (p.y - world.gobo_anchor.y) * world.gobo_normal.y;
+                // Crisp dramatic studio penumbra (~8 mm wide) slicing cleanly past the prism base
+                let t = ((signed_d + 3.5) / 8.0).clamp(0.0, 1.0);
+                let smooth = t * t * (3.0 - 2.0 * t);
+                1.0 - smooth * 0.996
+            } else {
+                1.0
+            };
+
+            // Deep velvet-black shadow half (0.003 floor ambient) so rainbow caustics BLAZE!
+            let lit = 0.003 + 0.98 * obj_shadow * gobo_vis;
+            let diffuse = base.scale(lit);
+
+            // Subtle matte paper sheen only on the illuminated half
+            let cos_v = (-rd.dot(n)).clamp(0.0, 1.0);
+            let paper_refl = if depth == 0 && max_depth >= 2 && cos_v < 0.52 && gobo_vis > 0.1 {
+                let r_dir = rd.reflect(n).normalized();
+                let f_r = 0.012 + 0.055 * (1.0 - cos_v).powi(4);
+                trace_cam_ray(
+                    world,
+                    p + n * 0.06,
+                    r_dir,
+                    medium,
+                    settings,
+                    depth + 1,
+                    max_depth.min(2),
+                    false,
+                    false,
+                    mono_lambda_nm,
+                    false,
+                    rng,
+                )
+                .scale(f_r * gobo_vis)
+            } else {
+                Rgb::ZERO
+            };
+
+            diffuse.add(paper_refl).add(photon_caustic.scale(1.65))
+        }
+
+        StudioBackdrop::Darkroom => {
+            // Velvet matte obsidian darkroom slate table for ultra-high-contrast spectral caustics
+            let base = Rgb(0.018, 0.022, 0.030);
+            let mut key_dir = Vec3::new(-0.28, 0.24, 0.93).normalized();
+            if hq {
+                key_dir = (key_dir
+                    + Vec3::new(
+                        (rng.next_f64() - 0.5) * 0.12,
+                        (rng.next_f64() - 0.5) * 0.12,
+                        0.0,
+                    ))
+                .normalized();
+            }
+            let sh = if world
+                .intersect_scene(p + n * 0.08, key_dir, false, false, settings.show_emitters)
+                .is_some()
+            {
+                0.28
+            } else {
+                1.0
+            };
+            let cos_v = (-rd.dot(n)).clamp(0.0, 1.0);
+            let refl = if depth == 0 && max_depth >= 2 {
+                let r_dir = rd.reflect(n).normalized();
+                let f_r = 0.04 + 0.22 * (1.0 - cos_v).powi(3);
+                trace_cam_ray(
+                    world,
+                    p + n * 0.06,
+                    r_dir,
+                    medium,
+                    settings,
+                    depth + 1,
+                    max_depth.min(2),
+                    false,
+                    false,
+                    mono_lambda_nm,
+                    false,
+                    rng,
+                )
+                .scale(f_r)
+            } else {
+                Rgb::ZERO
+            };
+            let beam_glow = table_beam_bounce(world, p, settings);
+            base.scale(0.35 + 0.85 * sh)
+                .add(refl)
+                .add(beam_glow)
+                .add(photon_caustic.scale(1.40))
+        }
+
+        StudioBackdrop::Breadboard | StudioBackdrop::Void => {
+            let edge_x = (p.x - world.table_min_x).min(world.table_max_x - p.x);
+            let edge_y = (p.y - world.table_min_y).min(world.table_max_y - p.y);
+            let edge = edge_x.min(edge_y);
+
+            let pitch = 25.0;
+            let gx = ((p.x / pitch).rem_euclid(1.0) - 0.5) * pitch;
+            let gy = ((p.y / pitch).rem_euclid(1.0) - 0.5) * pitch;
+            let hole_r = gx.hypot(gy);
+
+            let mut base = Rgb(0.026, 0.034, 0.048);
+            if edge < 2.2 {
+                base = Rgb(0.09, 0.14, 0.20);
+            } else if hole_r < 2.2 {
+                base = Rgb(0.005, 0.007, 0.011);
+            } else if hole_r < 3.0 {
+                base = Rgb(0.070, 0.088, 0.115);
+            } else if gx.abs() < 0.25 || gy.abs() < 0.25 {
+                base = Rgb(0.036, 0.048, 0.068);
+            }
+            if p.y.abs() < 0.45 && hole_r >= 2.2 {
+                base = base.add(Rgb(0.02, 0.08, 0.14));
+            }
+
+            let mut key_dir = Vec3::new(-0.22, -0.32, 0.92).normalized();
+            if hq {
+                key_dir = (key_dir
+                    + Vec3::new(
+                        (rng.next_f64() - 0.5) * 0.09,
+                        (rng.next_f64() - 0.5) * 0.09,
+                        0.0,
+                    ))
+                .normalized();
+            }
+            let in_shadow = world
+                .intersect_scene(p + n * 0.05, key_dir, false, true, settings.show_emitters)
+                .is_some();
+            let light_mul = if in_shadow { 0.34 } else { 1.0 };
+
+            let caustic_glow = table_beam_bounce(world, p, settings);
+            let cos_v = (-rd.dot(n)).clamp(0.0, 1.0);
+            let table_refl = if depth == 0 && max_depth >= 2 && hole_r >= 2.2 {
+                let r_dir = rd.reflect(n).normalized();
+                let f_r = 0.04 + 0.22 * (1.0 - cos_v).powi(3);
+                trace_cam_ray(
+                    world,
+                    p + n * 0.05,
+                    r_dir,
+                    medium,
+                    settings,
+                    depth + 1,
+                    max_depth.min(2),
+                    false,
+                    false,
+                    mono_lambda_nm,
+                    false,
+                    rng,
+                )
+                .scale(f_r)
+            } else {
+                Rgb::ZERO
+            };
+
+            let diff = base.scale(0.38 + 0.85 * light_mul * key_dir.z);
+            let spec = studio_specular(n, rd, 32.0, settings.backdrop).scale(0.18 * light_mul);
+            diff.add(spec)
+                .add(table_refl)
+                .add(caustic_glow)
+                .add(photon_caustic.scale(0.85))
+        }
     }
-    // Optical axis line (y = 0)
-    if p.y.abs() < 0.45 && hole_r >= 2.2 {
-        base = base.add(Rgb(0.02, 0.08, 0.14));
-    }
+}
 
-    // Contact shadow ray toward overhead studio key light
-    let key_dir = Vec3::new(-0.22, -0.32, 0.92).normalized();
-    let in_shadow = world
-        .intersect_scene(p + n * 0.05, key_dir, false, true)
-        .is_some();
-    let light_mul = if in_shadow { 0.34 } else { 1.0 };
-
-    // Smooth windowed spectral illumination on the breadboard directly under glowing laser beams
+fn table_beam_bounce(world: &RaytraceWorld3D, p: Vec3, settings: &Render3DSettings) -> Rgb {
     let mut caustic_glow = Rgb::ZERO;
     if settings.show_beams {
         let glow_r = 44.0_f64;
@@ -1323,33 +2629,10 @@ fn shade_breadboard_table(
             }
         }
     }
-
-    // Subtle satin anodized breadboard reflection (reflects lenses, mirrors, and glowing beams!)
-    let cos_v = (-rd.dot(n)).clamp(0.0, 1.0);
-    let table_refl = if depth == 0 && max_depth >= 2 && hole_r >= 2.2 {
-        let r_dir = rd.reflect(n).normalized();
-        let f_r = 0.04 + 0.22 * (1.0 - cos_v).powi(3);
-        let rc = trace_cam_ray(
-            world,
-            p + n * 0.05,
-            r_dir,
-            medium,
-            settings,
-            depth + 1,
-            max_depth.min(2),
-            false,
-            mono_lambda_nm,
-        );
-        rc.scale(f_r)
-    } else {
-        Rgb::ZERO
-    };
-
-    let diff = base.scale(0.38 + 0.85 * light_mul * key_dir.z);
-    let spec = studio_specular(n, rd, 32.0).scale(0.18 * light_mul);
-    diff.add(spec).add(table_refl).add(caustic_glow)
+    caustic_glow
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shade_anodized_metal(
     world: &RaytraceWorld3D,
     pos: Vec3,
@@ -1358,14 +2641,26 @@ fn shade_anodized_metal(
     albedo: Rgb,
     spec_strength: f64,
     shininess: f64,
+    backdrop: StudioBackdrop,
+    hq: bool,
+    rng: &mut FastRng,
 ) -> Rgb {
-    let key_dir = Vec3::new(-0.22, -0.32, 0.92).normalized();
+    let mut key_dir = Vec3::new(-0.22, -0.32, 0.92).normalized();
+    if hq {
+        key_dir = (key_dir
+            + Vec3::new(
+                (rng.next_f64() - 0.5) * 0.08,
+                (rng.next_f64() - 0.5) * 0.08,
+                0.0,
+            ))
+        .normalized();
+    }
     let fill_dir = Vec3::new(0.60, 0.45, 0.65).normalized();
     let ndl1 = n.dot(key_dir).max(0.0);
     let ndl2 = n.dot(fill_dir).max(0.0);
     let shadow = if ndl1 > 0.05
         && world
-            .intersect_scene(pos + n * 0.05, key_dir, false, false)
+            .intersect_scene(pos + n * 0.05, key_dir, false, false, false)
             .is_some()
     {
         0.45
@@ -1373,58 +2668,108 @@ fn shade_anodized_metal(
         1.0
     };
     let diffuse = albedo.scale(0.28 + 0.95 * ndl1 * shadow + 0.35 * ndl2);
-    let spec = studio_specular(n, rd, shininess).scale(spec_strength * shadow);
+    let spec = studio_specular(n, rd, shininess, backdrop).scale(spec_strength * shadow);
     diffuse.add(spec)
 }
 
-fn studio_specular(n: Vec3, rd: Vec3, shininess: f64) -> Rgb {
+fn studio_specular(n: Vec3, rd: Vec3, shininess: f64, backdrop: StudioBackdrop) -> Rgb {
     let v = -rd;
-    let key_dir = Vec3::new(-0.22, -0.32, 0.92).normalized();
+    let key_dir = match backdrop {
+        StudioBackdrop::BrightStudio => Vec3::new(-0.36, 0.28, 0.89).normalized(),
+        _ => Vec3::new(-0.22, -0.32, 0.92).normalized(),
+    };
     let rim_dir = Vec3::new(0.55, 0.50, 0.66).normalized();
     let h1 = (key_dir + v).normalized();
     let h2 = (rim_dir + v).normalized();
     let s1 = n.dot(h1).max(0.0).powf(shininess);
     let s2 = n.dot(h2).max(0.0).powf(shininess * 0.7);
-    Rgb(0.95, 0.98, 1.0)
-        .scale(s1)
-        .add(Rgb(0.45, 0.78, 1.0).scale(s2 * 0.5))
+    match backdrop {
+        StudioBackdrop::BrightStudio => Rgb(1.0, 1.0, 1.0)
+            .scale(s1 * 1.2)
+            .add(Rgb(0.82, 0.86, 0.92).scale(s2 * 0.5)),
+        _ => Rgb(0.95, 0.98, 1.0)
+            .scale(s1)
+            .add(Rgb(0.45, 0.78, 1.0).scale(s2 * 0.5)),
+    }
 }
 
-fn sample_studio_env(rd: Vec3) -> Rgb {
-    // Deep Obsidian Glass photonics studio dome with crisp overhead studio softboxes
-    let up = rd.z.clamp(-1.0, 1.0);
-    let base = if up >= 0.0 {
-        Rgb(0.018, 0.026, 0.044).lerp(Rgb(0.008, 0.012, 0.022), up.powf(0.6))
-    } else {
-        Rgb(0.016, 0.022, 0.036).lerp(Rgb(0.006, 0.009, 0.016), (-up).powf(0.6))
-    };
-
-    // Overhead studio softbox panels create gorgeous realistic reflections on curved glass & mirrors
-    let mut light = Rgb::ZERO;
-    if rd.z > 0.35 {
-        let px = rd.x / rd.z;
-        let py = rd.y / rd.z;
-        // Main cool-white studio overhead softbox
-        if (-1.1..=0.55).contains(&px) && (-0.75..=0.15).contains(&py) {
-            let ex = ((px + 1.1).min(0.55 - px) * 3.5).clamp(0.0, 1.0);
-            let ey = ((py + 0.75).min(0.15 - py) * 3.5).clamp(0.0, 1.0);
-            light = light.add(Rgb(0.85, 0.93, 1.0).scale(ex * ey * 0.95));
+fn sample_studio_env(rd: Vec3, backdrop: StudioBackdrop) -> Rgb {
+    match backdrop {
+        StudioBackdrop::BrightStudio => {
+            // High-contrast studio glassware photography cyclorama: sleek silvery-grey overhead
+            // ceiling + flanking black negative-fill studio flags + crisp asymmetric key softbox
+            // so both vertical facets and the top triangle gleam with authentic Leica macro contrast!
+            let up = rd.z.clamp(-1.0, 1.0);
+            let mut col = if up >= 0.0 {
+                Rgb(0.54, 0.56, 0.60).lerp(Rgb(0.16, 0.18, 0.22), up.powf(0.58))
+            } else {
+                Rgb(0.38, 0.40, 0.44).lerp(Rgb(0.025, 0.030, 0.038), (-up).powf(0.55))
+            };
+            // Flanking velvet-black negative-fill studio cards (defines crisp crystal bevels!)
+            if rd.x > 0.20 && rd.z > -0.25 && rd.z < 0.62 {
+                let fx = ((rd.x - 0.20) * 3.2).clamp(0.0, 1.0);
+                let fz = ((0.62 - rd.z) * 3.2).min((rd.z + 0.25) * 4.0).clamp(0.0, 1.0);
+                col = col.lerp(Rgb(0.012, 0.015, 0.020), fx * fz * 0.94);
+            }
+            if rd.x < -0.26 && rd.y > -0.35 && rd.z > -0.20 && rd.z < 0.62 {
+                let fx = ((-rd.x - 0.26) * 3.0).clamp(0.0, 1.0);
+                let fz = ((0.62 - rd.z) * 3.2).min((rd.z + 0.20) * 4.0).clamp(0.0, 1.0);
+                col = col.lerp(Rgb(0.03, 0.035, 0.044), fx * fz * 0.90);
+            }
+            // Crisp overhead studio softbox shifted left-overhead (gives top triangle silver gradient!)
+            if rd.z > 0.35 {
+                let px = rd.x / rd.z;
+                let py = rd.y / rd.z;
+                if (-1.45..=-0.18).contains(&px) && (-0.55..=0.85).contains(&py) {
+                    let ex = ((px + 1.45).min(-0.18 - px) * 3.5).clamp(0.0, 1.0);
+                    let ey = ((py + 0.55).min(0.85 - py) * 3.5).clamp(0.0, 1.0);
+                    col = col.add(Rgb(1.25, 1.28, 1.32).scale(ex * ey));
+                }
+                // Secondary crisp silver rim kicker strip on far right
+                if (0.85..=1.55).contains(&px) && (-0.8..=0.8).contains(&py) {
+                    let ex = ((px - 0.85).min(1.55 - px) * 4.0).clamp(0.0, 1.0);
+                    let ey = ((py + 0.8).min(0.8 - py) * 3.0).clamp(0.0, 1.0);
+                    col = col.add(Rgb(0.88, 0.92, 0.98).scale(ex * ey * 0.85));
+                }
+            }
+            col
         }
-        // Subtle cyan accent strip
-        if (0.75..=1.55).contains(&px) && (0.25..=1.05).contains(&py) {
-            let ex = ((px - 0.75).min(1.55 - px) * 3.5).clamp(0.0, 1.0);
-            let ey = ((py - 0.25).min(1.05 - py) * 3.5).clamp(0.0, 1.0);
-            light = light.add(Rgb(0.28, 0.72, 1.0).scale(ex * ey * 0.70));
+        _ => {
+            let up = rd.z.clamp(-1.0, 1.0);
+            let base = if up >= 0.0 {
+                Rgb(0.018, 0.026, 0.044).lerp(Rgb(0.008, 0.012, 0.022), up.powf(0.6))
+            } else {
+                Rgb(0.016, 0.022, 0.036).lerp(Rgb(0.006, 0.009, 0.016), (-up).powf(0.6))
+            };
+            let mut light = Rgb::ZERO;
+            if rd.z > 0.35 {
+                let px = rd.x / rd.z;
+                let py = rd.y / rd.z;
+                if (-1.1..=0.55).contains(&px) && (-0.75..=0.15).contains(&py) {
+                    let ex = ((px + 1.1).min(0.55 - px) * 3.5).clamp(0.0, 1.0);
+                    let ey = ((py + 0.75).min(0.15 - py) * 3.5).clamp(0.0, 1.0);
+                    light = light.add(Rgb(0.85, 0.93, 1.0).scale(ex * ey * 0.95));
+                }
+                if (0.75..=1.55).contains(&px) && (0.25..=1.05).contains(&py) {
+                    let ex = ((px - 0.75).min(1.55 - px) * 3.5).clamp(0.0, 1.0);
+                    let ey = ((py - 0.25).min(1.05 - py) * 3.5).clamp(0.0, 1.0);
+                    light = light.add(Rgb(0.28, 0.72, 1.0).scale(ex * ey * 0.70));
+                }
+            }
+            base.add(light)
         }
     }
-    base.add(light)
 }
 
-fn glass_absorption(mat: Material) -> Rgb {
+fn glass_absorption(mat: Material, backdrop: StudioBackdrop) -> Rgb {
+    if backdrop == StudioBackdrop::BrightStudio {
+        // Water-white optical laboratory crystal glass (negligible color cast!)
+        return Rgb(0.0005, 0.0004, 0.0003);
+    }
     match mat {
         Material::NBk7 => Rgb(0.0038, 0.0014, 0.0008),
         Material::NF2 => Rgb(0.0045, 0.0022, 0.0010),
-        Material::NSf11 => Rgb(0.0055, 0.0032, 0.0012),
+        Material::NSf11 => Rgb(0.0045, 0.0024, 0.0010),
         Material::NLak9 => Rgb(0.0032, 0.0018, 0.0012),
         Material::FusedSilica | Material::CaF2 => Rgb(0.0015, 0.0010, 0.0008),
         Material::Diamond => Rgb(0.0010, 0.0008, 0.0005),
@@ -1476,7 +2821,6 @@ fn eval_volumetric_beams(
         if !ray_hits_aabb(ro, rd, b.aabb_min, b.aabb_max, t_max) {
             continue;
         }
-        // Minimize ||(ro + t*rd) - (b.start + s*b.dir)||^2 over t in [0, t_max], s in [0, b.len]
         let w0 = ro - b.start;
         let dot_d = rd.dot(b.dir);
         let d_ro = w0.dot(rd);
@@ -1516,7 +2860,6 @@ fn eval_volumetric_beams(
         let halo_denom = 1.0 + d2 / b.halo_r_sq;
         let halo = 0.28 * win / (halo_denom * halo_denom);
         let k = b.intensity * brightness;
-        // Preserve rich spectral hue while letting focused beam cores brighten smoothly
         let c = b
             .color
             .scale((core + halo) * k)
@@ -1579,6 +2922,7 @@ impl RaytraceWorld3D {
         rd: Vec3,
         include_table: bool,
         include_posts: bool,
+        include_emitters: bool,
     ) -> Option<CamHit> {
         let mut best: Option<CamHit> = None;
         let mut best_t = f64::INFINITY;
@@ -1597,14 +2941,16 @@ impl RaytraceWorld3D {
         }
 
         // 2. Emitter Housings
-        for src in &self.sources {
-            if !ray_hits_sphere(ro, rd, src.bound_center, src.bound_radius_sq, best_t) {
-                continue;
-            }
-            if let Some(hit) = intersect_render_source(ro, rd, src) {
-                if hit.t < best_t {
-                    best_t = hit.t;
-                    best = Some(hit);
+        if include_emitters {
+            for src in &self.sources {
+                if !ray_hits_sphere(ro, rd, src.bound_center, src.bound_radius_sq, best_t) {
+                    continue;
+                }
+                if let Some(hit) = intersect_render_source(ro, rd, src) {
+                    if hit.t < best_t {
+                        best_t = hit.t;
+                        best = Some(hit);
+                    }
                 }
             }
         }
@@ -1631,38 +2977,44 @@ impl RaytraceWorld3D {
                     });
                 }
             }
-            for src in &self.sources {
-                if let Some((t, pos, n)) = intersect_vertical_post(
-                    ro,
-                    rd,
-                    src.post_xy.0,
-                    src.post_xy.1,
-                    self.table_z,
-                    src.post_top_z,
-                    2.4,
-                    best_t,
-                ) {
-                    best_t = t;
-                    best = Some(CamHit {
-                        t,
-                        pos,
-                        normal: n,
-                        mat: CamMat::PostMetal,
-                    });
+            if include_emitters {
+                for src in &self.sources {
+                    if let Some((t, pos, n)) = intersect_vertical_post(
+                        ro,
+                        rd,
+                        src.post_xy.0,
+                        src.post_xy.1,
+                        self.table_z,
+                        src.post_top_z,
+                        2.4,
+                        best_t,
+                    ) {
+                        best_t = t;
+                        best = Some(CamHit {
+                            t,
+                            pos,
+                            normal: n,
+                            mat: CamMat::PostMetal,
+                        });
+                    }
                 }
             }
         }
 
-        // 4. Optical Breadboard Table Plane
+        // 4. Studio Tabletop / Optical Breadboard Plane
         if include_table && rd.z.abs() > 1e-10 {
             let t = (self.table_z - ro.z) / rd.z;
             if t > EPS_T && t < best_t {
                 let p = ro + rd * t;
-                if p.x >= self.table_min_x
-                    && p.x <= self.table_max_x
-                    && p.y >= self.table_min_y
-                    && p.y <= self.table_max_y
-                {
+                let on_table = if self.infinite_table {
+                    p.x.abs() <= 4000.0 && p.y.abs() <= 4000.0
+                } else {
+                    p.x >= self.table_min_x
+                        && p.x <= self.table_max_x
+                        && p.y >= self.table_min_y
+                        && p.y <= self.table_max_y
+                };
+                if on_table {
                     best = Some(CamHit {
                         t,
                         pos: p,
@@ -1698,7 +3050,6 @@ fn intersect_vertical_post(
     let mut cur_t = best_t;
 
     if a > 1e-12 {
-        // Post shaft
         let b = 2.0 * (ox * rd.x + oy * rd.y);
         let c = ox * ox + oy * oy - r_post * r_post;
         let disc = b * b - 4.0 * a * c;
@@ -1713,7 +3064,6 @@ fn intersect_vertical_post(
                 }
             }
         }
-        // Pedestal base collar on table (height 3.2 mm, radius 7.5 mm)
         let r_base = 7.5;
         let c_base = ox * ox + oy * oy - r_base * r_base;
         let disc_b = b * b - 4.0 * a * c_base;
@@ -1729,7 +3079,6 @@ fn intersect_vertical_post(
             }
         }
     }
-    // Top cap of pedestal collar
     if rd.z.abs() > 1e-10 {
         let z_cap = z0 + 3.2;
         let t = (z_cap - ro.z) / rd.z;
@@ -1761,7 +3110,6 @@ fn intersect_render_source(ro: Vec3, rd: Vec3, src: &RenderSource) -> Option<Cam
     if let Some((t, pt, n)) = intersect_cylinder_rim_3d(lo, ld, x_back, x_front, src.radius) {
         consider(t, pt, n, CamMat::SourceBody { id: src.id });
     }
-    // Front emissive aperture disc + metallic bezel
     if ld.x.abs() > 1e-12 {
         let t_f = (x_front - lo.x) / ld.x;
         if t_f > EPS_T {
@@ -1794,6 +3142,23 @@ fn intersect_render_source(ro: Vec3, rd: Vec3, src: &RenderSource) -> Option<Cam
         normal: src.frame.dir_local_to_world(n).normalized(),
         mat,
     })
+}
+
+/// Compute subtle micro-bevel chamfer highlight near the 3 vertical ridges and top/bottom edges of a crystal prism.
+fn prism_edge_bevel_factor(pt: Vec3, apex_deg: f64, side_length: f64, hz: f64) -> f64 {
+    let verts = prism_vertices_local(apex_deg, side_length.max(2.0));
+    let mut min_d = (hz - pt.z.abs()).abs();
+    for v in &verts {
+        let dv = (pt.x - v.x).hypot(pt.y - v.y);
+        min_d = min_d.min(dv);
+    }
+    let bevel_w = 0.85;
+    if min_d < bevel_w {
+        let u = 1.0 - min_d / bevel_w;
+        u * u
+    } else {
+        0.0
+    }
 }
 
 fn intersect_render_element(
@@ -1841,7 +3206,6 @@ fn intersect_render_element(
                     },
                 );
             }
-            // Subtle anodized metallic edge rim around the mirror substrate (3.2 mm deep)
             let z_edge = conic_sag(h, radius, conic).unwrap_or(0.0);
             if let Some((t, pt, n)) =
                 intersect_cylinder_rim_3d(lo, ld, z_edge - 1.6, z_edge + 1.6, h + 0.15)
@@ -1888,6 +3252,7 @@ fn intersect_render_element(
                         side_a: material,
                         side_b: ambient,
                         coating,
+                        bevel_highlight: 0.0,
                     },
                 );
             }
@@ -1903,6 +3268,7 @@ fn intersect_render_element(
                         side_a: material,
                         side_b: ambient,
                         coating,
+                        bevel_highlight: 0.0,
                     },
                 );
             }
@@ -1944,6 +3310,7 @@ fn intersect_render_element(
                         side_a: mat1,
                         side_b: ambient,
                         coating,
+                        bevel_highlight: 0.0,
                     },
                 );
             }
@@ -1959,6 +3326,7 @@ fn intersect_render_element(
                         side_a: mat1,
                         side_b: mat2,
                         coating,
+                        bevel_highlight: 0.0,
                     },
                 );
             }
@@ -1974,6 +3342,7 @@ fn intersect_render_element(
                         side_a: mat2,
                         side_b: ambient,
                         coating,
+                        bevel_highlight: 0.0,
                     },
                 );
             }
@@ -1990,7 +3359,9 @@ fn intersect_render_element(
             material,
             coating,
         } => {
-            if let Some((t, pt, n)) = intersect_prism_3d(lo, ld, apex_deg, side_length) {
+            let hz = prism_half_z_eff(side_length, el.extrude_half_z);
+            if let Some((t, pt, n)) = intersect_prism_3d_h(lo, ld, apex_deg, side_length, hz) {
+                let bevel = prism_edge_bevel_factor(pt, apex_deg, side_length, hz);
                 consider(
                     t,
                     pt,
@@ -2000,6 +3371,7 @@ fn intersect_render_element(
                         side_a: material,
                         side_b: ambient,
                         coating,
+                        bevel_highlight: bevel,
                     },
                 );
             }
@@ -2118,8 +3490,12 @@ fn intersect_render_element(
 }
 
 /// Sample 3D wireframe polylines for an optical element (used in optional Wireframe / CAD overlay).
-pub fn sample_element_wireframe_3d(scene: &Scene, el: &crate::optics::elements::OpticalElement) -> Vec<Vec<Vec3>> {
+pub fn sample_element_wireframe_3d(
+    scene: &Scene,
+    el: &crate::optics::elements::OpticalElement,
+) -> Vec<Vec<Vec3>> {
     let f = scene.element_frame_3d(el);
+    let ext = scene.transform_3d(el.id).extrude_half_z;
     let mut loops = Vec::new();
     let circle = |x_pos: f64, r: f64, steps: usize| -> Vec<Vec3> {
         (0..=steps)
@@ -2171,8 +3547,14 @@ pub fn sample_element_wireframe_3d(scene: &Scene, el: &crate::optics::elements::
             ..
         } => {
             let tc = thickness.max(0.2);
-            let a1 = Asphere { a4: a4_front, a6: a6_front };
-            let a2 = Asphere { a4: a4_back, a6: a6_back };
+            let a1 = Asphere {
+                a4: a4_front,
+                a6: a6_front,
+            };
+            let a2 = Asphere {
+                a4: a4_back,
+                a6: a6_back,
+            };
             let h = effective_lens_half_height_asph(half_height, r1, k1, a1, r2, k2, a2, tc);
             let x1 = -0.5 * tc;
             let x2 = 0.5 * tc;
@@ -2210,7 +3592,14 @@ pub fn sample_element_wireframe_3d(scene: &Scene, el: &crate::optics::elements::
             ..
         } => {
             let h = effective_lens_half_height(half_height, r1, 0.0, r2, 0.0, t1.max(0.2))
-                .min(effective_lens_half_height(half_height, r2, 0.0, r3, 0.0, t2.max(0.2)));
+                .min(effective_lens_half_height(
+                    half_height,
+                    r2,
+                    0.0,
+                    r3,
+                    0.0,
+                    t2.max(0.2),
+                ));
             let x1 = -0.5 * (t1 + t2);
             let x2 = x1 + t1;
             let x3 = x2 + t2;
@@ -2224,7 +3613,7 @@ pub fn sample_element_wireframe_3d(scene: &Scene, el: &crate::optics::elements::
             ..
         } => {
             let verts = prism_vertices_local(apex_deg, side_length.max(2.0));
-            let hz = prism_half_z(side_length);
+            let hz = prism_half_z_eff(side_length, ext);
             for z in [-hz, hz] {
                 let mut tri: Vec<Vec3> = verts
                     .iter()

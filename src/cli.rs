@@ -19,7 +19,7 @@ use crate::optics::tracer3d::{
 };
 use crate::optics::{Vec2, LAMBDA_C, LAMBDA_D, LAMBDA_E, LAMBDA_F, LAMBDA_G};
 use crate::presets::{build_preset, resolve_preset_id, PRESETS};
-use crate::render3d::{render_scene_3d_png, Camera3D, Render3DSettings};
+use crate::render3d::{render_scene_3d_png, Camera3D, Render3DSettings, StudioBackdrop};
 
 #[derive(Debug, Default)]
 pub struct CliConfig {
@@ -64,6 +64,13 @@ pub struct CliConfig {
     pub image_size: (u32, u32),
     pub mode_3d: bool,
     pub cam_3d: Option<(f64, f64, Option<f64>)>,
+    pub studio_3d: Option<StudioBackdrop>,
+    pub spp_3d: Option<u32>,
+    pub caustics_3d: Option<bool>,
+    pub gobo_3d: Option<bool>,
+    pub dof_3d: Option<f32>,
+    pub bloom_3d: Option<f32>,
+    pub exposure_3d: Option<f32>,
 
     pub force_headless: bool,
     pub force_gui: bool,
@@ -130,6 +137,13 @@ OPTIMIZATION, HEADLESS ANALYSIS & EXPORT:
     --export-svg <file.svg>          Render publication-grade vector SVG bench diagram
     --export-png <file.png>          Render anti-aliased RGBA PNG bench diagram (or real 3D raytrace with --3d)
     --3d                             Enable real 3D skew-ray tracing & 3D physically-based raytraced rendering
+    --3d-studio <mode>               3D studio backdrop: breadboard | bright | darkroom | void
+    --spp <N>                        Progressive spectral path-tracing samples per pixel [default: 32]
+    --caustics / --no-caustics       Enable/disable photon-mapped continuous spectral tabletop caustics
+    --gobo                           Enable dramatic studio split shadow flag (for rainbow photography)
+    --dof <mm>                       Physical camera lens aperture (mm) for Depth-of-Field bokeh
+    --bloom <0..1.5>                 Physical HDR optical bloom glow strength [default: 0.28]
+    --exposure <mult>                HDR exposure multiplier [default: 1.0]
     --cam <yaw,pitch[,dist]>         Override 3D camera angles in degrees and optional distance (mm)
     --size <WxH>                     SVG/PNG dimensions [default: 1600x900]
     --headless                       Force headless execution (prints report if no export flags set)
@@ -241,6 +255,50 @@ where
                 cfg.image_size = parse_image_size(&v)?;
             }
             "--3d" => cfg.mode_3d = true,
+            "--3d-studio" => {
+                let v = next_val(&mut i, arg)?;
+                cfg.studio_3d = Some(StudioBackdrop::from_slug(&v).ok_or_else(|| {
+                    format!("Unknown --3d-studio '{v}'. Use: breadboard | bright | darkroom | void")
+                })?);
+                cfg.mode_3d = true;
+            }
+            "--spp" => {
+                let v = next_val(&mut i, arg)?;
+                cfg.spp_3d = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("Invalid --spp '{v}'"))?
+                        .clamp(1, 256),
+                );
+                cfg.mode_3d = true;
+            }
+            "--caustics" => {
+                cfg.caustics_3d = Some(true);
+                cfg.mode_3d = true;
+            }
+            "--no-caustics" => {
+                cfg.caustics_3d = Some(false);
+                cfg.mode_3d = true;
+            }
+            "--gobo" => {
+                cfg.gobo_3d = Some(true);
+                cfg.mode_3d = true;
+            }
+            "--dof" => {
+                let v = next_val(&mut i, arg)?;
+                cfg.dof_3d = Some(v.parse::<f32>().map_err(|_| format!("Invalid --dof '{v}'"))?);
+                cfg.mode_3d = true;
+            }
+            "--bloom" => {
+                let v = next_val(&mut i, arg)?;
+                cfg.bloom_3d = Some(v.parse::<f32>().map_err(|_| format!("Invalid --bloom '{v}'"))?);
+                cfg.mode_3d = true;
+            }
+            "--exposure" => {
+                let v = next_val(&mut i, arg)?;
+                cfg.exposure_3d =
+                    Some(v.parse::<f32>().map_err(|_| format!("Invalid --exposure '{v}'"))?);
+                cfg.mode_3d = true;
+            }
             "--cam" => {
                 let v = next_val(&mut i, arg)?;
                 let parts: Vec<&str> = v.split(',').collect();
@@ -299,6 +357,9 @@ fn apply_kv_flag(cfg: &mut CliConfig, k: &str, v: &str) -> Result<(), String> {
             | "--headless"
             | "--gui"
             | "--3d"
+            | "--caustics"
+            | "--no-caustics"
+            | "--gobo"
             | "--empty"
             | "--ghosts"
             | "--no-ghosts"
@@ -363,6 +424,27 @@ fn apply_kv_flag(cfg: &mut CliConfig, k: &str, v: &str) -> Result<(), String> {
     }
     if parsed.cam_3d.is_some() {
         cfg.cam_3d = parsed.cam_3d;
+    }
+    if parsed.studio_3d.is_some() {
+        cfg.studio_3d = parsed.studio_3d;
+    }
+    if parsed.spp_3d.is_some() {
+        cfg.spp_3d = parsed.spp_3d;
+    }
+    if parsed.caustics_3d.is_some() {
+        cfg.caustics_3d = parsed.caustics_3d;
+    }
+    if parsed.gobo_3d.is_some() {
+        cfg.gobo_3d = parsed.gobo_3d;
+    }
+    if parsed.dof_3d.is_some() {
+        cfg.dof_3d = parsed.dof_3d;
+    }
+    if parsed.bloom_3d.is_some() {
+        cfg.bloom_3d = parsed.bloom_3d;
+    }
+    if parsed.exposure_3d.is_some() {
+        cfg.exposure_3d = parsed.exposure_3d;
     }
     Ok(())
 }
@@ -478,8 +560,42 @@ pub fn execute_cli(cfg: CliConfig) -> Result<CliOutcome, String> {
                     .map_err(|e| format!("Failed to write '{}': {e}", p.display()))?;
             }
             if let Some(ref p) = cfg.export_png {
+                let mut rset = if preset_id == "studio_prism_caustic" {
+                    Render3DSettings::studio_photo()
+                } else {
+                    Render3DSettings::default()
+                };
+                if let Some(b) = cfg.studio_3d {
+                    rset.backdrop = b;
+                    if b == StudioBackdrop::BrightStudio {
+                        rset.show_emitters = false;
+                        rset.caustics_enabled = true;
+                    }
+                }
+                if let Some(spp) = cfg.spp_3d {
+                    rset.target_spp = spp;
+                }
+                if let Some(c) = cfg.caustics_3d {
+                    rset.caustics_enabled = c;
+                }
+                if let Some(g) = cfg.gobo_3d {
+                    rset.gobo_shadow = g;
+                }
+                if let Some(d) = cfg.dof_3d {
+                    rset.dof_aperture_mm = d;
+                }
+                if let Some(bl) = cfg.bloom_3d {
+                    rset.bloom_strength = bl;
+                }
+                if let Some(ev) = cfg.exposure_3d {
+                    rset.exposure = ev;
+                }
                 let mut cam = Camera3D::default();
-                cam.fit_scene(&scene);
+                if preset_id == "studio_prism_caustic" && cfg.cam_3d.is_none() {
+                    cam.fit_studio_hero(&scene);
+                } else {
+                    cam.fit_scene(&scene);
+                }
                 if let Some((yaw, pitch, dist)) = cfg.cam_3d {
                     cam.yaw_rad = yaw.to_radians();
                     cam.pitch_rad = pitch.to_radians().clamp(-1.52, 1.54);
@@ -491,7 +607,7 @@ pub fn execute_cli(cfg: CliConfig) -> Result<CliOutcome, String> {
                     &scene,
                     &trace3d,
                     &cam,
-                    &Render3DSettings::default(),
+                    &rset,
                     cfg.image_size.0,
                     cfg.image_size.1,
                 )?;

@@ -403,17 +403,26 @@ pub fn intersect_rect_plate_3d(
     }
 }
 
+/// Effective half-extrusion depth (mm) for a 3D prism, honoring optional `Transform3D::extrude_half_z`.
+#[inline]
+pub fn prism_half_z_eff(side_length: f64, extrude_override: f64) -> f64 {
+    if extrude_override > 1.0 {
+        extrude_override
+    } else {
+        prism_half_z(side_length)
+    }
+}
+
 /// Exact intersection of a 3D local ray with a solid extruded triangular prism
-/// (3 rectangular side faces + 2 triangular Z end caps).
-/// Returns `(t, local_pt, outward_normal)`.
-pub fn intersect_prism_3d(
+/// with explicit half-extrusion `half_z`. Returns `(t, local_pt, outward_normal)`.
+pub fn intersect_prism_3d_h(
     origin: Vec3,
     dir: Vec3,
     apex_deg: f64,
     side_length: f64,
+    hz: f64,
 ) -> Option<(f64, Vec3, Vec3)> {
     let verts = prism_vertices_local(apex_deg, side_length.max(2.0));
-    let hz = prism_half_z(side_length);
     let mut best: Option<(f64, Vec3, Vec3)> = None;
 
     // 3 rectangular side faces extruded along Z
@@ -460,6 +469,18 @@ pub fn intersect_prism_3d(
     }
 
     best
+}
+
+/// Exact intersection of a 3D local ray with a solid extruded triangular prism
+/// (3 rectangular side faces + 2 triangular Z end caps).
+/// Returns `(t, local_pt, outward_normal)`.
+pub fn intersect_prism_3d(
+    origin: Vec3,
+    dir: Vec3,
+    apex_deg: f64,
+    side_length: f64,
+) -> Option<(f64, Vec3, Vec3)> {
+    intersect_prism_3d_h(origin, dir, apex_deg, side_length, prism_half_z(side_length))
 }
 
 #[inline]
@@ -1015,7 +1036,8 @@ fn find_closest_hit_3d(
     let mut best: Option<HitInfo3D> = None;
     for &(idx, ref frame) in frames {
         let el = &scene.elements[idx];
-        if let Some(hit) = intersect_element_3d(ray, el, frame, scene.settings.ambient) {
+        let ext_hz = scene.transform_3d(el.id).extrude_half_z;
+        if let Some(hit) = intersect_element_3d(ray, el, frame, ext_hz, scene.settings.ambient) {
             if best.is_none_or(|b| hit.t < b.t) {
                 best = Some(hit);
             }
@@ -1028,6 +1050,7 @@ fn intersect_element_3d(
     ray: &ActiveRay3D,
     el: &OpticalElement,
     frame: &Frame3D,
+    extrude_half_z: f64,
     ambient: Material,
 ) -> Option<HitInfo3D> {
     let lo = frame.world_to_local(ray.origin);
@@ -1204,7 +1227,10 @@ fn intersect_element_3d(
             material,
             coating,
         } => {
-            if let Some((t, pt, n_out)) = intersect_prism_3d(lo, ld, apex_deg, side_length) {
+            let hz = prism_half_z_eff(side_length, extrude_half_z);
+            if let Some((t, pt, n_out)) =
+                intersect_prism_3d_h(lo, ld, apex_deg, side_length, hz)
+            {
                 consider(
                     t,
                     pt,

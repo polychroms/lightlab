@@ -93,6 +93,12 @@ pub const PRESETS: &[PresetInfo] = &[
         name: "13. 3D Optical Periscope & Elevated Asphere",
         summary: "True 3D out-of-plane bench: 45° pitched mirrors lift a 532 nm beam +44 mm in Z into an elevated hyperbolic asphere.",
     },
+    PresetInfo {
+        id: "studio_prism_caustic",
+        category: "3D Out-of-Plane Optics",
+        name: "14. Studio Crystal Prism & Rainbow Caustic (Photo RT)",
+        summary: "Tall upright N-SF11 crystal prism on a dramatic studio tabletop with photon-mapped continuous spectral rainbow caustics & internal reflections.",
+    },
 ];
 
 /// Resolve preset by exact ID, 1-based index ("1".."12"), or case-insensitive substring.
@@ -127,6 +133,7 @@ pub fn build_preset(id: &str) -> Scene {
         "malus_isolator" => preset_malus_isolator(),
         "michelson_interferometer" => preset_michelson_interferometer(),
         "periscope_3d" => preset_periscope_3d(),
+        "studio_prism_caustic" => preset_studio_prism_caustic(),
         _ => preset_biconvex_aberration(),
     }
 }
@@ -992,11 +999,11 @@ fn preset_periscope_3d() -> Scene {
     let r2 = -(n - 1.0) * f;
     let k2 = -(n * n);
     let mut transforms_3d = BTreeMap::new();
-    transforms_3d.insert(1, Transform3D { z_mm: -18.0, pitch_deg: 0.0 });
-    transforms_3d.insert(2, Transform3D { z_mm: -18.0, pitch_deg: -45.0 });
-    transforms_3d.insert(3, Transform3D { z_mm: 26.0, pitch_deg: -45.0 });
-    transforms_3d.insert(4, Transform3D { z_mm: 26.0, pitch_deg: 0.0 });
-    transforms_3d.insert(5, Transform3D { z_mm: 26.0, pitch_deg: 0.0 });
+    transforms_3d.insert(1, Transform3D { z_mm: -18.0, pitch_deg: 0.0, extrude_half_z: 0.0 });
+    transforms_3d.insert(2, Transform3D { z_mm: -18.0, pitch_deg: -45.0, extrude_half_z: 0.0 });
+    transforms_3d.insert(3, Transform3D { z_mm: 26.0, pitch_deg: -45.0, extrude_half_z: 0.0 });
+    transforms_3d.insert(4, Transform3D { z_mm: 26.0, pitch_deg: 0.0, extrude_half_z: 0.0 });
+    transforms_3d.insert(5, Transform3D { z_mm: 26.0, pitch_deg: 0.0, extrude_half_z: 0.0 });
 
     Scene {
         name: "3D Optical Periscope & Elevated Asphere".into(),
@@ -1078,6 +1085,63 @@ fn preset_periscope_3d() -> Scene {
                 kind: ElementKind::Detector { half_height: 16.0 },
             },
         ],
+        next_id: 10,
+        transforms_3d,
+    }
+}
+
+fn preset_studio_prism_caustic() -> Scene {
+    // Tall slender upright 60 deg Schott N-F2 flint crystal prism standing flush on a studio sweep.
+    // Flat back face at +Y, front vertical ridge pointing toward the camera (angle = 182 deg).
+    // Collimated studio white beam enters along 232 deg (from upper-right toward lower-left,
+    // aligned with the dramatic diagonal gobo shadow): primary refraction blazes a 10.7 deg
+    // continuous Sellmeier rainbow diagonally down-right across the velvet-black shadow, while
+    // internal Fresnel reflection exits out the right face as an achromatic horizontal white ribbon!
+    let mut transforms_3d = BTreeMap::new();
+    transforms_3d.insert(
+        2,
+        Transform3D {
+            z_mm: 0.0,
+            pitch_deg: 0.0,
+            extrude_half_z: 54.0,
+        },
+    );
+
+    Scene {
+        name: "Studio Crystal Prism & Rainbow Caustic".into(),
+        description: "Continuous-spectrum photon-mapped rainbow caustic + achromatic internal Fresnel ribbon + multi-bounce spectral crystal glass path tracing on a high-contrast studio tabletop.".into(),
+        settings: SimulationSettings {
+            trace_fresnel_ghosts: true,
+            max_bounces: 14,
+            ..Default::default()
+        },
+        sources: vec![LightSource {
+            id: 1,
+            name: "Studio White Collimator".into(),
+            enabled: true,
+            position: Vec2::new(105.0, 134.0),
+            angle_deg: 232.0,
+            kind: SourceKind::Collimated {
+                beam_width: 24.0,
+                ray_count: 7,
+            },
+            spectrum: SpectrumMode::Visible7,
+            polarization: PolarizationMode::Unpolarized,
+            power_mw: 20.0,
+        }],
+        elements: vec![OpticalElement {
+            id: 2,
+            name: "N-F2 Crystal Prism (108mm Tall)".into(),
+            enabled: true,
+            position: Vec2::new(0.0, 0.0),
+            angle_deg: 182.0,
+            kind: ElementKind::Prism {
+                apex_deg: 60.0,
+                side_length: 38.0,
+                material: Material::NF2,
+                coating: Coating::Uncoated,
+            },
+        }],
         next_id: 10,
         transforms_3d,
     }
