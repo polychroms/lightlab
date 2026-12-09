@@ -3,6 +3,7 @@ pub mod export;
 pub mod optics;
 pub mod presets;
 pub mod render3d;
+pub mod tauri_app;
 pub mod ui;
 
 #[cfg(test)]
@@ -498,5 +499,38 @@ mod tests {
                 .expect("Studio crystal prism caustic PNG");
         assert!(studio_png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
         assert!(studio_png.len() > 3_000);
+    }
+
+    #[test]
+    fn tauri_liquid_glass_session_bridge_and_3d_packets_work() {
+        use crate::tauri_app::TauriSession;
+        let mut sess = TauriSession::new(None);
+        let init = sess.snapshot(true);
+        assert_eq!(init.presets.len(), 14);
+        assert!(!init.materials.is_empty());
+        assert!(!init.element_shapes.is_empty());
+        assert!(!init.rays.is_empty());
+
+        let init_rms = init.analysis.focus.expect("singlet focus").rms_spot_radius_um;
+        sess.optimize("asphere").expect("optimize asphere via TauriSession");
+        let after_opt = sess.snapshot(false);
+        let opt_rms = after_opt.analysis.focus.expect("opt focus").rms_spot_radius_um;
+        assert!(opt_rms < init_rms * 0.05);
+        assert!(after_opt.can_undo);
+        sess.undo();
+        assert!(sess.snapshot(false).can_redo);
+
+        sess.load_preset_id("studio_prism_caustic");
+        assert!(sess.start_3d);
+        let pkt = sess.render_3d_packet(160, 120, false);
+        assert_eq!(pkt.len(), 32 + 160 * 120 * 4);
+        let rw = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+        let rh = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
+        let spp = u32::from_le_bytes(pkt[8..12].try_into().unwrap());
+        assert_eq!((rw, rh, spp), (160, 120, 1));
+        let re = sess.retonemap_3d_packet(0.45, 1.15);
+        assert_eq!(re.len(), 32 + 160 * 120 * 4);
+        let ov = sess.build_overlay_3d(800, 600);
+        assert_eq!(ov.axis_triad.len(), 3);
     }
 }

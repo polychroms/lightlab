@@ -1,6 +1,6 @@
 # LightLab
 
-Precision 2D & 3D scientific optics studio and headless CLI written in Rust (`f64` physics + Obsidian Glass `eframe`/`egui` GUI).
+Precision 2D & 3D scientific optics studio and headless CLI written in Rust (`f64` physics + **Tauri v2 Liquid Glass** Dark/Light GUI + `--classic-gui` `eframe`/`egui` fallback).
 
 ## Capabilities
 
@@ -9,13 +9,14 @@ Precision 2D & 3D scientific optics studio and headless CLI written in Rust (`f6
 - **Real 3D Mode & Studio Spectral Raytracer**: True 3D skew-ray optical tracer with out-of-plane `z`, `pitch`, and prism `extrude_half_z` transforms, 2D `(Δy, Δz)` detector spot diagrams, and a multi-threaded progressive spectral path tracer (`CausticMap` continuous 390–705 nm photon-mapped rainbows & Fresnel ribbons, hero-wavelength dispersion, thin-lens DoF bokeh, HDR optical bloom + ACES tone mapping, and `Breadboard` / `BrightStudio` / `Darkroom` / `Void` backdrops).
 - **Full 4×4 Mueller-Stokes Polarization & Coherent Interferometry**: Tracks $[S_0, S_1, S_2, S_3]$ across dielectric Fresnel interfaces (Brewster $R_p = 0$, TIR Fresnel-rhomb phase retardance), Linear Polarizers (exact Malus's law), $\lambda/4$ & $\lambda/2$ Waveplates (optical isolators), and coherent phasor superposition on Detectors ($\text{OPL} = \sum n_k d_k$).
 - **ABCD Paraxial Solver & Built-In Optical Optimizer**: Cascaded $2\times 2$ Gaussian matrix ($\det = 1$, EFL, BFL, FFL, $H_1/H_2$, $F_1/F_2$, Cassegrain two-mirror support), closed-form minimum-RMS best focus, Airy diffraction limit, LSA/TSA, Fraunhofer $F$–$d$–$C$ LCA, Wavefront OPD & Maréchal Strehl ratio, plus one-click **Coddington Lens Bending** and **Aspheric ($K_1, A_4, A_6$)** optimizers.
-- **Obsidian Glass Studio GUI**: 14 categorized presets, 2D Bench & Progressive 3D Raytrace toggle (`3`), Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), interactive Ruler/Protractor (`M`), iso-OPL Wavefront crests (`W`), Dispersion $n(\lambda)$ & Fresnel $R_s/R_p(\theta)$ plots, and direct `.svg` / `.png` / `.csv` / `.txt` / `.json` export.
+- **Tauri Liquid Glass Studio GUI**: Adaptive Dark & Light frosted refractive glass UI (`backdrop-filter: blur`), 14 categorized presets, 2D Bench & Progressive 3D Raytrace toggle (`3`), Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), interactive Ruler/Protractor (`M`), iso-OPL Wavefront crests (`W`), Dispersion $n(\lambda)$ & Fresnel $R_s/R_p(\theta)$ plots, direct `.svg` / `.png` / `.csv` / `.txt` / `.json` export, plus `--classic-gui` `egui` mode.
 - **Ergonomic Headless CLI**: Compose benches, inspect glass datasheets, optimize lenses, print 2D/3D reports or JSON, and render publication-ready vector `.svg` or spectral raytraced 3D `.png` diagrams without a display server.
 
 ## Quick CLI Examples
 
 ```bash
-lightlab                                  # Launch Obsidian Glass Studio GUI
+lightlab                                  # Launch Tauri Liquid Glass Studio GUI
+lightlab --classic-gui                    # Launch classic Obsidian Glass eframe GUI
 lightlab --help                           # Full CLI reference
 lightlab --list-presets                   # List all 14 scientific presets
 lightlab --list-glasses                   # Optical glass datasheet table
@@ -35,4 +36,4 @@ cargo test --release
 ./packaging/build-appimage.sh
 ```
 
-The AppImage is generated at `dist/LightLab-2.1.0-x86_64.AppImage`.
+The AppImage is generated at `dist/LightLab-2.2.0-x86_64.AppImage`.

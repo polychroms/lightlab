@@ -10,80 +10,13 @@ use crate::optics::tracer3d::{Analysis3D, PupilPattern3D, Trace3DConfig, TraceRe
 use crate::optics::{wavelength_to_rgb, Vec3};
 use crate::render3d::{
     accumulate_raytrace_pass, resolve_hdr_to_rgba, sample_element_wireframe_3d, Camera3D,
-    CameraPreset3D, Picked3D, RaytraceWorld3D, Render3DSettings, StudioBackdrop,
+    CameraPreset3D, Picked3D, RaytraceWorld3D, Render3DSettings, RenderKey3D, StudioBackdrop,
 };
 use crate::ui::canvas::SelectedItem;
 use crate::ui::theme::{
     draw_glass_panel, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_VIOLET,
     BG_CANVAS, BORDER_GLASS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RenderKey3D {
-    scene_rev: u64,
-    w: u32,
-    h: u32,
-    yaw_bits: u64,
-    pitch_bits: u64,
-    dist_bits: u64,
-    tx_bits: u64,
-    ty_bits: u64,
-    tz_bits: u64,
-    flags: u32,
-    bright_bits: u32,
-    dof_bits: u32,
-    hq: bool,
-}
-
-impl RenderKey3D {
-    fn from_state(
-        scene_rev: u64,
-        w: u32,
-        h: u32,
-        cam: &Camera3D,
-        settings: &Render3DSettings,
-        hq: bool,
-    ) -> Self {
-        let mut flags = (settings.backdrop as u32) & 0x7;
-        if settings.show_bench_table {
-            flags |= 1 << 3;
-        }
-        if settings.show_emitters {
-            flags |= 1 << 4;
-        }
-        if settings.chromatic_glass {
-            flags |= 1 << 5;
-        }
-        if settings.spectral_rt {
-            flags |= 1 << 6;
-        }
-        if settings.caustics_enabled {
-            flags |= 1 << 7;
-        }
-        if settings.gobo_shadow {
-            flags |= 1 << 8;
-        }
-        if settings.show_beams {
-            flags |= 1 << 9;
-        }
-        flags |= (settings.max_camera_bounces & 0xF) << 12;
-        Self {
-            scene_rev,
-            w,
-            h,
-            yaw_bits: cam.yaw_rad.to_bits(),
-            pitch_bits: cam.pitch_rad.to_bits(),
-            dist_bits: cam.distance.to_bits(),
-            tx_bits: cam.target.x.to_bits(),
-            ty_bits: cam.target.y.to_bits(),
-            tz_bits: cam.target.z.to_bits(),
-            flags,
-            bright_bits: settings.beam_brightness.to_bits(),
-            dof_bits: settings.dof_aperture_mm.to_bits(),
-            hq,
-        }
-    }
-}
 
 pub struct Viewport3DState {
     pub camera: Camera3D,

@@ -1,6 +1,7 @@
 use std::io::Cursor;
 
 use image::{ImageFormat, RgbaImage};
+use serde::{Deserialize, Serialize};
 
 use crate::optics::elements::{
     Coating, ElementKind, Frame3D, PolarizerKind, Scene, SourceKind, SpectrumMode,
@@ -52,7 +53,7 @@ pub fn spectral_cie_rgb(lambda_nm: f64) -> [f64; 3] {
 // ORBIT 3D CAMERA & STUDIO SETTINGS
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CameraPreset3D {
     Isometric,
     TopDown,
@@ -61,7 +62,7 @@ pub enum CameraPreset3D {
     StudioHero,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StudioBackdrop {
     #[default]
     Breadboard,
@@ -101,7 +102,7 @@ impl StudioBackdrop {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Camera3D {
     pub target: Vec3,
     pub yaw_rad: f64,
@@ -261,7 +262,7 @@ impl Camera3D {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Render3DSettings {
     pub backdrop: StudioBackdrop,
     pub show_bench_table: bool,
@@ -335,6 +336,73 @@ impl Render3DSettings {
 pub enum Picked3D {
     Source(u64),
     Element(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderKey3D {
+    pub scene_rev: u64,
+    pub w: u32,
+    pub h: u32,
+    pub yaw_bits: u64,
+    pub pitch_bits: u64,
+    pub dist_bits: u64,
+    pub tx_bits: u64,
+    pub ty_bits: u64,
+    pub tz_bits: u64,
+    pub flags: u32,
+    pub bright_bits: u32,
+    pub dof_bits: u32,
+    pub hq: bool,
+}
+
+impl RenderKey3D {
+    pub fn from_state(
+        scene_rev: u64,
+        w: u32,
+        h: u32,
+        cam: &Camera3D,
+        settings: &Render3DSettings,
+        hq: bool,
+    ) -> Self {
+        let mut flags = (settings.backdrop as u32) & 0x7;
+        if settings.show_bench_table {
+            flags |= 1 << 3;
+        }
+        if settings.show_emitters {
+            flags |= 1 << 4;
+        }
+        if settings.chromatic_glass {
+            flags |= 1 << 5;
+        }
+        if settings.spectral_rt {
+            flags |= 1 << 6;
+        }
+        if settings.caustics_enabled {
+            flags |= 1 << 7;
+        }
+        if settings.gobo_shadow {
+            flags |= 1 << 8;
+        }
+        if settings.show_beams {
+            flags |= 1 << 9;
+        }
+        flags |= (settings.max_camera_bounces & 0xF) << 12;
+        Self {
+            scene_rev,
+            w,
+            h,
+            yaw_bits: cam.yaw_rad.to_bits(),
+            pitch_bits: cam.pitch_rad.to_bits(),
+            dist_bits: cam.distance.to_bits(),
+            tx_bits: cam.target.x.to_bits(),
+            ty_bits: cam.target.y.to_bits(),
+            tz_bits: cam.target.z.to_bits(),
+            flags,
+            bright_bits: settings.beam_brightness.to_bits(),
+            dof_bits: settings.dof_aperture_mm.to_bits(),
+            hq,
+        }
+    }
 }
 
 // ============================================================================

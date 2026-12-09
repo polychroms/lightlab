@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::optics::elements::{
     Coating, ElementKind, Frame3D, GratingMode, LightSource, OpticalElement, PolarizerKind, Scene,
@@ -29,7 +29,7 @@ pub fn plate_half_z(half_height: f64) -> f64 {
 }
 
 /// Sampling pattern across a 3D beam pupil.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PupilPattern3D {
     /// True 3D concentric hexagonal circular pupil (filling y^2 + z^2 <= R^2).
     CircularHex,
@@ -38,7 +38,7 @@ pub enum PupilPattern3D {
 }
 
 /// Configuration for the real 3D skew-ray optical tracer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trace3DConfig {
     /// Concentric ring count for CircularHex (1 -> 7, 2 -> 19, 3 -> 37, 4 -> 61, 5 -> 91 rays).
     pub pupil_rings: usize,

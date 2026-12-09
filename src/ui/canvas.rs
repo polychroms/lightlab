@@ -1206,7 +1206,7 @@ fn draw_dashed_line(
     }
 }
 
-fn element_visual_radius(el: &OpticalElement) -> f64 {
+pub fn element_visual_radius(el: &OpticalElement) -> f64 {
     match el.kind {
         ElementKind::Mirror { half_height, .. }
         | ElementKind::ThickLens { half_height, .. }
