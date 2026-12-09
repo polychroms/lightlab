@@ -11,18 +11,20 @@
 
 /* Dark Crystal Liquid Glass (default) */
 html[data-theme="dark"] {
+  color-scheme: dark;
   --bg-backdrop: #050811;
   --stage-canvas: #070b14;
   --glass-bg: linear-gradient(150deg, rgba(24, 34, 56, 0.62), rgba(14, 20, 34, 0.50) 55%, rgba(19, 28, 46, 0.58));
   --glass-card-bg: linear-gradient(155deg, rgba(28, 40, 64, 0.56), rgba(16, 23, 38, 0.44));
   --glass-hud-bg: rgba(12, 18, 32, 0.62);
-  --glass-ctrl: rgba(34, 48, 76, 0.46);
-  --glass-ctrl-hover: rgba(48, 68, 106, 0.68);
+  --glass-ctrl: rgba(34, 48, 76, 0.58);
+  --glass-ctrl-hover: rgba(48, 68, 106, 0.78);
   --glass-ctrl-active: rgba(56, 189, 248, 0.24);
+  --glass-menu-bg: linear-gradient(160deg, rgba(20, 30, 50, 0.88), rgba(11, 17, 30, 0.84));
   --glass-modal-bg: linear-gradient(155deg, rgba(20, 29, 48, 0.86), rgba(11, 16, 28, 0.84));
-  --rim-border: rgba(168, 210, 255, 0.19);
-  --rim-hairline: rgba(152, 192, 240, 0.12);
-  --specular-top: rgba(255, 255, 255, 0.22);
+  --rim-border: rgba(168, 210, 255, 0.22);
+  --rim-hairline: rgba(152, 192, 240, 0.13);
+  --specular-top: rgba(255, 255, 255, 0.24);
   --specular-bot: rgba(255, 255, 255, 0.05);
   --drop-shadow: rgba(0, 4, 16, 0.56);
   --text-primary: #eef4fc;
@@ -41,14 +43,16 @@ html[data-theme="dark"] {
 
 /* Light Frosted Liquid Glass (Apple Liquid Glass Light Mode) */
 html[data-theme="light"] {
+  color-scheme: light;
   --bg-backdrop: #e5ecf6;
   --stage-canvas: #eef3fa;
   --glass-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.72), rgba(242, 247, 255, 0.54) 55%, rgba(255, 255, 255, 0.66));
   --glass-card-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.78), rgba(244, 248, 255, 0.58));
   --glass-hud-bg: rgba(252, 254, 255, 0.72);
-  --glass-ctrl: rgba(255, 255, 255, 0.68);
-  --glass-ctrl-hover: rgba(255, 255, 255, 0.92);
+  --glass-ctrl: rgba(255, 255, 255, 0.72);
+  --glass-ctrl-hover: rgba(255, 255, 255, 0.94);
   --glass-ctrl-active: rgba(14, 165, 233, 0.18);
+  --glass-menu-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.90), rgba(240, 246, 255, 0.86));
   --glass-modal-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.90), rgba(243, 247, 255, 0.86));
   --rim-border: rgba(255, 255, 255, 0.86);
   --rim-hairline: rgba(25, 45, 78, 0.11);
@@ -207,7 +211,8 @@ body {
   .pill-refract {
     display: none;
   }
-  .glass-select {
+  .glass-select,
+  .topbar .lg-select {
     max-width: 185px;
   }
 }
@@ -415,14 +420,26 @@ body {
   border-color: var(--rim-border);
 }
 
+input[type="checkbox"] {
+  accent-color: var(--accent-cyan);
+  cursor: pointer;
+}
+
+.lg-hidden-native {
+  display: none !important;
+}
+
 .glass-select,
 .glass-input,
-.glass-textarea {
+.glass-textarea,
+.lg-select-trigger {
+  -webkit-appearance: none;
+  appearance: none;
   background: var(--glass-ctrl);
   color: var(--text-primary);
   border: 1px solid var(--rim-border);
-  border-radius: 9px;
-  padding: 4px 8px;
+  border-radius: 10px;
+  padding: 4px 10px;
   font-family: var(--font-sans);
   font-size: 11.5px;
   outline: none;
@@ -435,16 +452,66 @@ body {
   cursor: pointer;
 }
 
-.glass-select option,
-.glass-select optgroup {
-  background: #101726;
-  color: #e8f0fa;
+.lg-select-host {
+  flex: 1;
+  min-width: 0;
+  display: flex;
 }
 
-html[data-theme="light"] .glass-select option,
-html[data-theme="light"] .glass-select optgroup {
-  background: #f8fafc;
-  color: #0f172a;
+.lg-select {
+  position: relative;
+  display: inline-flex;
+  max-width: 248px;
+}
+
+.lg-select.sm {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lg-select-trigger {
+  width: 100%;
+  height: 29px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-weight: 500;
+  text-align: left;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.lg-select.sm .lg-select-trigger {
+  height: 25px;
+  font-size: 11px;
+  border-radius: 9px;
+  padding: 3px 8px;
+}
+
+.lg-select-trigger:hover,
+.lg-select-trigger.open {
+  background: var(--glass-ctrl-hover);
+  border-color: var(--accent-cyan);
+}
+
+.lg-select-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lg-select-caret {
+  font-size: 10px;
+  color: var(--text-secondary);
+  transition: transform 0.14s ease;
+}
+
+.lg-select-trigger.open .lg-select-caret {
+  transform: rotate(180deg);
+  color: var(--accent-cyan);
 }
 
 .glass-select.sm {
@@ -537,6 +604,61 @@ html[data-theme="light"] .glass-select optgroup {
 .menu-sub {
   font-size: 10.2px;
   color: var(--text-muted);
+}
+
+.lg-select-menu {
+  position: fixed;
+  z-index: 260;
+  min-width: 0;
+  max-width: 340px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--glass-menu-bg);
+}
+
+.lg-select-menu::-webkit-scrollbar {
+  width: 6px;
+}
+
+.lg-select-menu::-webkit-scrollbar-thumb {
+  background: var(--rim-border);
+  border-radius: 999px;
+}
+
+.lg-select-group {
+  padding: 6px 9px 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent-amber);
+}
+
+.lg-select-opt {
+  width: 100%;
+  display: block;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 6px 10px;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.4px;
+  cursor: pointer;
+}
+
+.lg-select-opt:hover {
+  background: var(--glass-ctrl-hover);
+  border-color: var(--rim-border);
+}
+
+.lg-select-opt.active {
+  background: var(--glass-ctrl-active);
+  border-color: var(--accent-cyan);
+  color: var(--accent-cyan);
+  font-weight: 600;
 }
 
 /* Workspace Columns */

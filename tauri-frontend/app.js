@@ -7,7 +7,7 @@ import {
   drawRayFanPlot,
   drawSpotDiagram3d,
 } from './plots.js';
-import { invoke } from './utils.js';
+import { invoke, mountLiquidSelect } from './utils.js';
 import { Viewport3DController } from './viewport3d.js';
 
 const $ = (id) => document.getElementById(id);
@@ -150,6 +150,7 @@ class LightLabStudioApp {
   async init() {
     this._applySavedTheme();
     this._wireUiEvents();
+    mountLiquidSelect($('ambient-select'));
     const initial = await invoke('init_studio');
     this.presets = initial.presets || [];
     this.materials = initial.materials || [];
@@ -207,6 +208,7 @@ class LightLabStudioApp {
     customOpt.value = 'custom';
     customOpt.textContent = 'Custom Optical Bench';
     sel.appendChild(customOpt);
+    mountLiquidSelect(sel);
   }
 
   _applySnapshot(snap, refit2d = false) {
@@ -814,6 +816,24 @@ class LightLabStudioApp {
     return d;
   }
 
+  _makeSelect(options, currentValue, onChange) {
+    const host = document.createElement('div');
+    host.className = 'lg-select-host';
+    const sel = document.createElement('select');
+    sel.className = 'glass-select sm';
+    for (const [val, lbl] of options) {
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = lbl;
+      sel.appendChild(o);
+    }
+    sel.value = currentValue;
+    sel.addEventListener('change', () => onChange(sel.value));
+    host.appendChild(sel);
+    mountLiquidSelect(sel);
+    return host;
+  }
+
   _renderInspector() {
     const body = $('inspector-body');
     const title = $('inspector-title');
@@ -859,17 +879,15 @@ class LightLabStudioApp {
         'Power mW:', this._numInput(src.power_mw, 0.2, 0.01, 10000, (v) => { src.power_mw = v; this.commitScene(true); }),
       ));
 
-      const specSel = document.createElement('select');
-      specSel.className = 'glass-select sm';
-      [['mono', 'Monochromatic'], ['fdc', 'Fraunhofer F-d-C (3λ)'], ['vis7', 'Visible Spectrum (7λ)']].forEach(([val, lbl]) => {
-        const o = document.createElement('option'); o.value = val; o.textContent = lbl; specSel.appendChild(o);
-      });
-      specSel.value = src.spectrum === 'FraunhoferFDC' ? 'fdc' : src.spectrum === 'Visible7' ? 'vis7' : 'mono';
-      specSel.addEventListener('change', () => {
-        src.spectrum = specSel.value === 'fdc' ? 'FraunhoferFDC' : specSel.value === 'vis7' ? 'Visible7' : { Monochromatic: { lambda_nm: 587.5618 } };
-        this.commitScene(true);
-      });
-      body.appendChild(this._makeRow('Spectrum:', specSel));
+      const specVal = src.spectrum === 'FraunhoferFDC' ? 'fdc' : src.spectrum === 'Visible7' ? 'vis7' : 'mono';
+      body.appendChild(this._makeRow('Spectrum:', this._makeSelect(
+        [['mono', 'Monochromatic'], ['fdc', 'Fraunhofer F-d-C (3λ)'], ['vis7', 'Visible Spectrum (7λ)']],
+        specVal,
+        (v) => {
+          src.spectrum = v === 'fdc' ? 'FraunhoferFDC' : v === 'vis7' ? 'Visible7' : { Monochromatic: { lambda_nm: 587.5618 } };
+          this.commitScene(true);
+        },
+      )));
 
       if (src.spectrum?.Monochromatic) {
         const lamRow = document.createElement('div');
@@ -890,24 +908,22 @@ class LightLabStudioApp {
         body.appendChild(lamRow);
       }
 
-      const polSel = document.createElement('select');
-      polSel.className = 'glass-select sm';
-      [
-        ['Unpolarized', 'Unpolarized (50/50)'],
-        ['PPolarized', 'p-Polarized (0° TM)'],
-        ['SPolarized', 's-Polarized (90° TE)'],
-        ['LinearAngle', 'Linear (Custom Angle)'],
-        ['CircularRight', 'Circular Right (RCP)'],
-        ['CircularLeft', 'Circular Left (LCP)'],
-      ].forEach(([val, lbl]) => {
-        const o = document.createElement('option'); o.value = val; o.textContent = lbl; polSel.appendChild(o);
-      });
-      polSel.value = typeof src.polarization === 'string' ? src.polarization : 'LinearAngle';
-      polSel.addEventListener('change', () => {
-        src.polarization = polSel.value === 'LinearAngle' ? { LinearAngle: { deg: 45 } } : polSel.value;
-        this.commitScene(true);
-      });
-      body.appendChild(this._makeRow('Polarization:', polSel));
+      const polVal = typeof src.polarization === 'string' ? src.polarization : 'LinearAngle';
+      body.appendChild(this._makeRow('Polarization:', this._makeSelect(
+        [
+          ['Unpolarized', 'Unpolarized (50/50)'],
+          ['PPolarized', 'p-Polarized (0° TM)'],
+          ['SPolarized', 's-Polarized (90° TE)'],
+          ['LinearAngle', 'Linear (Custom Angle)'],
+          ['CircularRight', 'Circular Right (RCP)'],
+          ['CircularLeft', 'Circular Left (LCP)'],
+        ],
+        polVal,
+        (v) => {
+          src.polarization = v === 'LinearAngle' ? { LinearAngle: { deg: 45 } } : v;
+          this.commitScene(true);
+        },
+      )));
       if (src.polarization?.LinearAngle) {
         body.appendChild(this._makeRow(
           'Pol Angle (°):',
@@ -1061,22 +1077,19 @@ class LightLabStudioApp {
         'l/mm:', this._numInput(g.lines_per_mm, 5, 10, 3600, (v) => { g.lines_per_mm = v; this.commitScene(true); }),
         '±Order:', this._numInput(g.max_order, 1, 0, 4, (v) => { g.max_order = Math.round(v); this.commitScene(true); }),
       ));
-      const mSel = document.createElement('select'); mSel.className = 'glass-select sm';
-      [['Transmission', 'Transmission'], ['Reflection', 'Reflection']].forEach(([v, t]) => {
-        const o = document.createElement('option'); o.value = v; o.textContent = t; mSel.appendChild(o);
-      });
-      mSel.value = g.mode;
-      mSel.addEventListener('change', () => { g.mode = mSel.value; this.commitScene(true); });
+      const mSel = this._makeSelect(
+        [['Transmission', 'Transmission'], ['Reflection', 'Reflection']],
+        g.mode,
+        (v) => { g.mode = v; this.commitScene(true); },
+      );
       body.appendChild(this._makePair('Semi-H:', this._numInput(g.half_height, 0.4, 2, 120, (v) => { g.half_height = v; this.commitScene(true); }), 'Mode:', mSel));
     } else if (k.Waveplate) {
       const w = k.Waveplate;
-      const wSel = document.createElement('select'); wSel.className = 'glass-select sm';
-      [['LinearPolarizer', 'Linear Polarizer (Malus)'], ['QuarterWavePlate', 'Quarter-Wave (λ/4)'], ['HalfWavePlate', 'Half-Wave (λ/2)']].forEach(([v, t]) => {
-        const o = document.createElement('option'); o.value = v; o.textContent = t; wSel.appendChild(o);
-      });
-      wSel.value = w.kind;
-      wSel.addEventListener('change', () => { w.kind = wSel.value; this.commitScene(true); });
-      body.appendChild(this._makeRow('Type:', wSel));
+      body.appendChild(this._makeRow('Type:', this._makeSelect(
+        [['LinearPolarizer', 'Linear Polarizer (Malus)'], ['QuarterWavePlate', 'Quarter-Wave (λ/4)'], ['HalfWavePlate', 'Half-Wave (λ/2)']],
+        w.kind,
+        (v) => { w.kind = v; this.commitScene(true); },
+      )));
       body.appendChild(this._makePair(
         'Axis °:', this._numInput(w.axis_deg, 0.5, -180, 180, (v) => { w.axis_deg = v; this.commitScene(true); }),
         'Semi-H:', this._numInput(w.half_height, 0.4, 2, 120, (v) => { w.half_height = v; this.commitScene(true); }),
@@ -1116,20 +1129,12 @@ class LightLabStudioApp {
 
   _materialPicker(label, curMat, onChange) {
     const wrap = document.createElement('div');
-    const sel = document.createElement('select'); sel.className = 'glass-select sm';
-    for (const m of this.materials) {
-      const o = document.createElement('option');
-      o.value = typeof m.variant === 'string' ? m.variant : 'NBk7';
-      o.textContent = m.name;
-      sel.appendChild(o);
-    }
-    const cust = document.createElement('option'); cust.value = '__custom'; cust.textContent = 'Custom Glass';
-    sel.appendChild(cust);
-    sel.value = typeof curMat === 'string' ? curMat : '__custom';
-    sel.addEventListener('change', () => {
-      onChange(sel.value === '__custom' ? { Custom: { nd: 1.55, abbe_vd: 50 } } : sel.value);
-    });
-    wrap.appendChild(this._makeRow(label, sel));
+    const opts = this.materials.map((m) => [typeof m.variant === 'string' ? m.variant : 'NBk7', m.name]);
+    opts.push(['__custom', 'Custom Glass']);
+    const curVal = typeof curMat === 'string' ? curMat : '__custom';
+    wrap.appendChild(this._makeRow(label, this._makeSelect(opts, curVal, (v) => {
+      onChange(v === '__custom' ? { Custom: { nd: 1.55, abbe_vd: 50 } } : v);
+    })));
     if (curMat?.Custom) {
       wrap.appendChild(this._makePair(
         'n_d:', this._numInput(curMat.Custom.nd, 0.002, 1, 4, (v) => onChange({ Custom: { ...curMat.Custom, nd: v } })),
@@ -1141,13 +1146,12 @@ class LightLabStudioApp {
 
   _coatingPicker(cur, onChange) {
     const wrap = document.createElement('div');
-    const sel = document.createElement('select'); sel.className = 'glass-select sm';
-    [['Uncoated', 'Uncoated (Exact Fresnel)'], ['IdealAR', 'Ideal AR (0% R)'], ['ResidualAR', 'AR Coated (0.5% R)']].forEach(([v, t]) => {
-      const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o);
-    });
-    sel.value = typeof cur === 'string' ? cur : 'ResidualAR';
-    sel.addEventListener('change', () => onChange(sel.value === 'ResidualAR' ? { ResidualAR: { reflectance: 0.005 } } : sel.value));
-    wrap.appendChild(this._makeRow('Coating:', sel));
+    const curVal = typeof cur === 'string' ? cur : 'ResidualAR';
+    wrap.appendChild(this._makeRow('Coating:', this._makeSelect(
+      [['Uncoated', 'Uncoated (Exact Fresnel)'], ['IdealAR', 'Ideal AR (0% R)'], ['ResidualAR', 'AR Coated (0.5% R)']],
+      curVal,
+      (v) => onChange(v === 'ResidualAR' ? { ResidualAR: { reflectance: 0.005 } } : v),
+    )));
     if (cur?.ResidualAR) {
       wrap.appendChild(this._makeRow(
         'Residual R (%):',

@@ -1,6 +1,6 @@
 [package]
 name = "lightlab"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2021"
 description = "Precision 2D & 3D scientific optics studio (Tauri Liquid Glass GUI & CLI) with Sellmeier dispersion, Mueller-Stokes polarization, conic/aspheric skew ray tracing, progressive spectral 3D caustic raytracer, ABCD paraxial solver, optimizer, and SVG/PNG export"
 license = "MIT"

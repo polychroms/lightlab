@@ -81,3 +81,137 @@ export function wavelengthToCss(lambdaNm, alpha = 1.0) {
   const ib = Math.round(255 * Math.pow(b * factor, gamma));
   return `rgba(${ir},${ig},${ib},${alpha})`;
 }
+
+let activeSelectMenu = null;
+
+function closeActiveLiquidSelect() {
+  if (!activeSelectMenu) return;
+  activeSelectMenu.menu.remove();
+  activeSelectMenu.trigger.classList.remove('open');
+  activeSelectMenu.trigger.setAttribute('aria-expanded', 'false');
+  activeSelectMenu = null;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize', closeActiveLiquidSelect);
+  document.addEventListener('click', (e) => {
+    if (activeSelectMenu && !activeSelectMenu.menu.contains(e.target) && !activeSelectMenu.trigger.contains(e.target)) {
+      closeActiveLiquidSelect();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeActiveLiquidSelect();
+  });
+}
+
+/** Upgrade a native <select> into a cross-platform Liquid Glass frosted dropdown popover. */
+export function mountLiquidSelect(selectEl) {
+  if (!selectEl) return selectEl;
+  let wrap = selectEl.nextElementSibling;
+  if (!wrap || !wrap.classList.contains('lg-select')) {
+    wrap = document.createElement('div');
+    wrap.className = selectEl.classList.contains('sm') ? 'lg-select sm' : 'lg-select';
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'lg-select-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+
+    const lbl = document.createElement('span');
+    lbl.className = 'lg-select-label';
+    const caret = document.createElement('span');
+    caret.className = 'lg-select-caret';
+    caret.textContent = '▾';
+    trigger.append(lbl, caret);
+    wrap.appendChild(trigger);
+
+    selectEl.classList.add('lg-hidden-native');
+    selectEl.after(wrap);
+
+    const syncLabel = () => {
+      const opt = selectEl.selectedOptions[0] || selectEl.options[0];
+      lbl.textContent = opt ? opt.textContent : '';
+      trigger.title = opt?.title || selectEl.title || lbl.textContent;
+    };
+
+    const nativeValDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+    if (nativeValDesc) {
+      Object.defineProperty(selectEl, 'value', {
+        get() { return nativeValDesc.get.call(this); },
+        set(v) { nativeValDesc.set.call(this, v); syncLabel(); },
+        configurable: true,
+      });
+    }
+    selectEl._syncLiquid = syncLabel;
+
+    trigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (activeSelectMenu?.select === selectEl) {
+        closeActiveLiquidSelect();
+        return;
+      }
+      closeActiveLiquidSelect();
+
+      const menu = document.createElement('div');
+      menu.className = 'glass-menu lg-select-menu';
+      menu.setAttribute('role', 'listbox');
+
+      const addOpt = (opt) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'lg-select-opt' + (opt.value === selectEl.value ? ' active' : '');
+        b.textContent = opt.textContent;
+        if (opt.title) b.title = opt.title;
+        b.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const changed = selectEl.value !== opt.value;
+          selectEl.value = opt.value;
+          closeActiveLiquidSelect();
+          if (changed) selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        menu.appendChild(b);
+      };
+
+      for (const child of selectEl.children) {
+        if (child.tagName === 'OPTGROUP') {
+          const h = document.createElement('div');
+          h.className = 'lg-select-group';
+          h.textContent = child.label;
+          menu.appendChild(h);
+          for (const opt of child.children) addOpt(opt);
+        } else if (child.tagName === 'OPTION') {
+          addOpt(child);
+        }
+      }
+
+      document.body.appendChild(menu);
+      const tr = trigger.getBoundingClientRect();
+      const maxH = Math.min(360, window.innerHeight - 24);
+      const minW = Math.max(tr.width, 190);
+      menu.style.minWidth = `${minW}px`;
+      menu.style.maxHeight = `${maxH}px`;
+      const menuW = Math.max(menu.getBoundingClientRect().width, minW);
+      const spaceBelow = window.innerHeight - tr.bottom - 10;
+      const spaceAbove = tr.top - 10;
+      const menuH = Math.min(menu.scrollHeight + 12, maxH);
+      const top = spaceBelow >= menuH || spaceBelow >= spaceAbove
+        ? Math.min(window.innerHeight - menuH - 8, tr.bottom + 5)
+        : Math.max(8, tr.top - menuH - 5);
+      const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, tr.left));
+      menu.style.top = `${top}px`;
+      menu.style.left = `${left}px`;
+
+      trigger.classList.add('open');
+      trigger.setAttribute('aria-expanded', 'true');
+      activeSelectMenu = { select: selectEl, trigger, menu };
+      const cur = menu.querySelector('.lg-select-opt.active');
+      if (cur) cur.scrollIntoView({ block: 'nearest' });
+    });
+
+    syncLabel();
+  } else if (selectEl._syncLiquid) {
+    selectEl._syncLiquid();
+  }
+  return selectEl;
+}
+
