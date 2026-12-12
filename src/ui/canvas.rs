@@ -11,8 +11,9 @@ use crate::optics::geometry::{
 use crate::optics::tracer::TraceResult;
 use crate::optics::{wavelength_to_rgb, Vec2};
 use crate::ui::theme::{
-    draw_glass_panel, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, BG_CANVAS,
-    BORDER_GLASS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    draw_hud_panel, vertical_divider, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_PRIMARY,
+    ACCENT_VIOLET, BG_CANVAS, BG_PANEL, BORDER_DEFAULT, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +140,7 @@ pub struct CanvasOutcome {
     pub fit_requested: bool,
 }
 
-/// Render the interactive 2D optical bench canvas with Obsidian Glass HUDs.
+/// Render the interactive 2D optical bench canvas with matte HUD readouts.
 pub fn draw_optical_canvas(
     ui: &mut egui::Ui,
     scene: &mut Scene,
@@ -154,6 +155,55 @@ pub fn draw_optical_canvas(
         push_undo_before_drag: false,
         fit_requested: false,
     };
+
+    // Docked Viewport Control & Live Telemetry Sub-Header (never overlaps bench grid)
+    egui::Frame::new()
+        .fill(BG_PANEL)
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let bar_r = ui.max_rect();
+            ui.painter().line_segment(
+                [
+                    Pos2::new(bar_r.min.x - 10.0, bar_r.max.y + 3.5),
+                    Pos2::new(bar_r.max.x + 10.0, bar_r.max.y + 3.5),
+                ],
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.toggle_value(&mut view.show_grid, "Grid");
+                ui.toggle_value(&mut view.show_cardinal, "H/F");
+                ui.toggle_value(&mut view.show_wavefronts, "Waves")
+                    .on_hover_text("Show iso-OPL wavefront phase crests [W]");
+                ui.toggle_value(&mut view.show_normals, "Normals");
+                if ui
+                    .toggle_value(&mut scene.settings.trace_fresnel_ghosts, "Ghosts")
+                    .changed()
+                {
+                    outcome.mutated = true;
+                }
+                ui.toggle_value(&mut view.snap_grid, "Snap");
+                vertical_divider(ui, 18.0);
+                if ui.button("Fit").on_hover_text("Fit View [F]").clicked() {
+                    outcome.fit_requested = true;
+                }
+
+                if view.show_telemetry_hud {
+                    let telem = format_2d_telemetry_strip(analysis);
+                    if !telem.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(telem)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(ACCENT_PRIMARY),
+                            );
+                        });
+                    }
+                }
+            });
+        });
 
     let avail = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
@@ -418,40 +468,8 @@ pub fn draw_optical_canvas(
         }
     }
 
-    // 10. Floating Obsidian Glass Telemetry & Ray-Probe HUDs
-    if view.show_telemetry_hud {
-        draw_top_right_telemetry_glass(&painter, rect, analysis);
-    }
+    // 10. Floating Matte Cursor & Ray-Probe HUD + Scale Bar
     draw_hud_overlay(&painter, rect, view, ui, trace, hover_ray);
-
-    // 11. Floating top-left overlay pill controls inside canvas
-    let overlay_rect = Rect::from_min_size(
-        Pos2::new(rect.min.x + 10.0, rect.min.y + 10.0),
-        EguiVec2::new(382.0, 28.0),
-    );
-    draw_glass_panel(&painter, overlay_rect, BORDER_GLASS, 7);
-    let mut child_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(overlay_rect.shrink2(EguiVec2::new(6.0, 3.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child_ui.spacing_mut().item_spacing.x = 4.0;
-    child_ui.toggle_value(&mut view.show_grid, "Grid");
-    child_ui.toggle_value(&mut view.show_cardinal, "H/F");
-    child_ui
-        .toggle_value(&mut view.show_wavefronts, "Waves")
-        .on_hover_text("Show iso-OPL wavefront phase crests [W]");
-    child_ui.toggle_value(&mut view.show_normals, "Normals");
-    if child_ui
-        .toggle_value(&mut scene.settings.trace_fresnel_ghosts, "Ghosts")
-        .changed()
-    {
-        outcome.mutated = true;
-    }
-    child_ui.toggle_value(&mut view.snap_grid, "Snap");
-    if child_ui.button("Fit").on_hover_text("Fit View [F]").clicked() {
-        outcome.fit_requested = true;
-    }
 
     outcome
 }
@@ -519,16 +537,12 @@ fn draw_ruler_overlay(
         let galley =
             painter.layout_no_wrap(label, egui::FontId::monospace(10.5), TEXT_PRIMARY);
         let box_r = Rect::from_center_size(mid, galley.size() + EguiVec2::new(14.0, 8.0));
-        draw_glass_panel(painter, box_r, ACCENT_EMERALD, 6);
+        draw_hud_panel(painter, box_r, ACCENT_EMERALD, 5);
         painter.galley(box_r.min + EguiVec2::new(7.0, 4.0), galley, Color32::WHITE);
     }
 }
 
-fn draw_top_right_telemetry_glass(
-    painter: &egui::Painter,
-    rect: Rect,
-    analysis: &OpticalAnalysis,
-) {
+fn format_2d_telemetry_strip(analysis: &OpticalAnalysis) -> String {
     let mut items: Vec<String> = Vec::new();
     if let Some(p) = &analysis.paraxial {
         if let Some(efl) = p.efl_mm {
@@ -548,18 +562,7 @@ fn draw_top_right_telemetry_glass(
             items.push(format!("Det {:.2} mW ({:.0}%)", d.total_power_mw, d.throughput_pct));
         }
     }
-    if items.is_empty() {
-        return;
-    }
-
-    let text = items.join("  ·  ");
-    let galley = painter.layout_no_wrap(text, egui::FontId::monospace(10.5), ACCENT_CYAN);
-    let box_rect = Rect::from_min_size(
-        Pos2::new(rect.max.x - galley.size().x - 26.0, rect.min.y + 10.0),
-        galley.size() + EguiVec2::new(16.0, 10.0),
-    );
-    draw_glass_panel(painter, box_rect, BORDER_GLASS, 7);
-    painter.galley(box_rect.min + EguiVec2::new(8.0, 5.0), galley, Color32::WHITE);
+    items.join("  |  ")
 }
 
 fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
@@ -580,8 +583,8 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
     let tl = view.screen_to_world(rect, rect.min);
     let br = view.screen_to_world(rect, rect.max);
 
-    let minor_col = Color32::from_rgba_unmultiplied(120, 145, 180, 13);
-    let major_col = Color32::from_rgba_unmultiplied(130, 160, 200, 32);
+    let minor_col = Color32::from_rgba_unmultiplied(160, 172, 190, 11);
+    let major_col = Color32::from_rgba_unmultiplied(165, 178, 198, 25);
     let font = egui::FontId::monospace(9.5);
 
     let mut x = (tl.x / minor).floor() * minor;
@@ -610,14 +613,14 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
             [Pos2::new(sx, rect.min.y), Pos2::new(sx, rect.max.y)],
             Stroke::new(1.0_f32, major_col),
         );
-        if sx > rect.min.x + 400.0 && sx < rect.max.x - 24.0 {
+        if sx > rect.min.x + 28.0 && sx < rect.max.x - 24.0 {
             let label = if major >= 1.0 {
                 format!("{:.0}", xm)
             } else {
                 format!("{:.1}", xm)
             };
             painter.text(
-                Pos2::new(sx + 2.0, rect.min.y + 4.0),
+                Pos2::new(sx + 3.0, rect.min.y + 4.0),
                 egui::Align2::LEFT_TOP,
                 label,
                 font.clone(),
@@ -654,7 +657,7 @@ fn draw_metric_grid(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
 
 fn draw_optical_axis(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
     let origin = view.world_to_screen(rect, Vec2::ZERO);
-    let axis_col = Color32::from_rgba_unmultiplied(150, 180, 220, 62);
+    let axis_col = Color32::from_rgba_unmultiplied(165, 178, 198, 56);
     if origin.y >= rect.min.y && origin.y <= rect.max.y {
         draw_dashed_line(
             painter,
@@ -668,7 +671,7 @@ fn draw_optical_axis(painter: &egui::Painter, rect: Rect, view: &CanvasView) {
     if origin.x >= rect.min.x && origin.x <= rect.max.x {
         painter.line_segment(
             [Pos2::new(origin.x, rect.min.y), Pos2::new(origin.x, rect.max.y)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 180, 220, 30)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(165, 178, 198, 28)),
         );
     }
 }
@@ -1127,10 +1130,10 @@ fn draw_hud_overlay(
         let text = lines.join("\n");
         let galley = painter.layout_no_wrap(text, font.clone(), TEXT_PRIMARY);
         let box_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x + 10.0, rect.max.y - galley.size().y - 18.0),
+            Pos2::new(rect.min.x + 12.0, rect.max.y - galley.size().y - 20.0),
             galley.size() + EguiVec2::new(16.0, 10.0),
         );
-        draw_glass_panel(painter, box_rect, BORDER_GLASS, 7);
+        draw_hud_panel(painter, box_rect, BORDER_DEFAULT, 6);
         painter.galley(box_rect.min + EguiVec2::new(8.0, 5.0), galley, Color32::WHITE);
     }
 

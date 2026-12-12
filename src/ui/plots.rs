@@ -7,8 +7,8 @@ use crate::optics::material::{
 use crate::optics::tracer3d::DetectorMetrics3D;
 use crate::optics::{wavelength_to_rgb, LAMBDA_C, LAMBDA_D, LAMBDA_F};
 use crate::ui::theme::{
-    ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, BG_CANVAS, BORDER_HAIRLINE,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, BG_CARD_HEADER, BG_WELL,
+    BORDER_DEFAULT, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 fn spec_color(lambda_nm: f64, alpha: u8) -> Color32 {
@@ -16,36 +16,87 @@ fn spec_color(lambda_nm: f64, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
-fn alloc_plot_box(ui: &mut egui::Ui, height: f32, title: &str) -> (egui::Painter, Rect) {
+fn alloc_plot_box(
+    ui: &mut egui::Ui,
+    height: f32,
+    title: &str,
+    legend: Option<&str>,
+) -> (egui::Painter, Rect) {
     let (rect, _) = ui.allocate_exact_size(
         EguiVec2::new(ui.available_width().max(120.0), height),
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(7), BG_CANVAS);
+    painter.rect_filled(rect, CornerRadius::same(6), BG_WELL);
+
+    let header_rect = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + 22.0));
+    painter.rect_filled(
+        header_rect,
+        CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        },
+        BG_CARD_HEADER,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.min.x, header_rect.max.y),
+            Pos2::new(rect.max.x, header_rect.max.y),
+        ],
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+    );
     painter.rect_stroke(
         rect,
-        CornerRadius::same(7),
-        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, BORDER_DEFAULT),
         StrokeKind::Inside,
     );
     painter.text(
-        Pos2::new(rect.min.x + 8.0, rect.min.y + 4.0),
-        egui::Align2::LEFT_TOP,
+        Pos2::new(rect.min.x + 8.0, header_rect.center().y),
+        egui::Align2::LEFT_CENTER,
         title,
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(10.8),
         TEXT_PRIMARY,
     );
+    if let Some(leg) = legend {
+        painter.text(
+            Pos2::new(rect.max.x - 8.0, header_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            leg,
+            egui::FontId::monospace(9.5),
+            TEXT_MUTED,
+        );
+    }
     let plot = Rect::from_min_max(
-        Pos2::new(rect.min.x + 46.0, rect.min.y + 21.0),
-        Pos2::new(rect.max.x - 10.0, rect.max.y - 19.0),
+        Pos2::new(rect.min.x + 48.0, header_rect.max.y + 8.0),
+        Pos2::new(rect.max.x - 10.0, rect.max.y - 20.0),
     );
+    let sub_grid = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+    for frac in [0.25_f32, 0.5, 0.75] {
+        let gx = plot.min.x + plot.width() * frac;
+        let gy = plot.min.y + plot.height() * frac;
+        painter.line_segment(
+            [Pos2::new(gx, plot.min.y), Pos2::new(gx, plot.max.y)],
+            Stroke::new(1.0_f32, sub_grid),
+        );
+        painter.line_segment(
+            [Pos2::new(plot.min.x, gy), Pos2::new(plot.max.x, gy)],
+            Stroke::new(1.0_f32, sub_grid),
+        );
+    }
     (painter, plot)
 }
 
 /// Draw Transverse Ray Aberration Fan: dy (um) vs normalized pupil coordinate [-1, 1].
 pub fn draw_ray_fan_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
-    let (painter, plot) = alloc_plot_box(ui, 142.0, "Transverse Ray Fan — Δy (μm) vs Pupil p");
+    let (painter, plot) = alloc_plot_box(
+        ui,
+        152.0,
+        "Transverse Ray Fan",
+        Some("Δy (μm) vs Pupil"),
+    );
 
     if samples.len() < 2 {
         painter.text(
@@ -90,11 +141,7 @@ pub fn draw_ray_fan_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
 
 /// Draw Wavefront Error (OPD in waves) vs normalized pupil coordinate [-1, 1].
 pub fn draw_opd_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
-    let (painter, plot) = alloc_plot_box(
-        ui,
-        142.0,
-        "Wavefront OPD (waves λ) vs Pupil p  [±0.25λ Rayleigh]",
-    );
+    let (painter, plot) = alloc_plot_box(ui, 152.0, "Wavefront OPD (λ)", Some("±0.25λ Rayleigh"));
 
     if samples.len() < 3 {
         painter.text(
@@ -152,8 +199,8 @@ pub fn draw_opd_plot(ui: &mut egui::Ui, samples: &[FanSample]) {
 
 /// Draw Detector Irradiance Histogram (bars = incoherent power, amber curve = coherent interferogram).
 pub fn draw_detector_irradiance(ui: &mut egui::Ui, det: &DetectorMetrics) {
-    let title = format!("Detector Profile: {} (bars: Incoh, line: Coherent)", det.detector_name);
-    let (painter, plot) = alloc_plot_box(ui, 138.0, &title);
+    let title = format!("Detector Irradiance — {}", det.detector_name);
+    let (painter, plot) = alloc_plot_box(ui, 146.0, &title, Some("Bars: Inc | Line: Coh"));
 
     if det.irradiance_bins.is_empty() || det.hit_count == 0 {
         painter.text(
@@ -200,7 +247,7 @@ pub fn draw_detector_irradiance(ui: &mut egui::Ui, det: &DetectorMetrics) {
             Pos2::new(plot.min.x, plot.max.y),
             Pos2::new(plot.max.x, plot.max.y),
         ],
-        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        Stroke::new(1.0_f32, BORDER_DEFAULT),
     );
     let y_first = det.irradiance_bins.first().map(|b| b.0).unwrap_or(0.0);
     let y_last = det.irradiance_bins.last().map(|b| b.0).unwrap_or(0.0);
@@ -230,8 +277,8 @@ pub fn draw_detector_irradiance(ui: &mut egui::Ui, det: &DetectorMetrics) {
 
 /// Interactive Sellmeier Dispersion Curve n(lambda) across 380..780 nm with Fraunhofer F, d, C markers.
 pub fn draw_dispersion_plot(ui: &mut egui::Ui, mat: Material, active_lambda_nm: f64) {
-    let title = format!("Sellmeier Dispersion — {} n(λ)", mat.name());
-    let (painter, plot) = alloc_plot_box(ui, 148.0, &title);
+    let title = format!("Sellmeier Dispersion — {}", mat.name());
+    let (painter, plot) = alloc_plot_box(ui, 156.0, &title, Some("n(λ) 380–780 nm"));
 
     let pts_raw = mat.sample_dispersion(380.0, 780.0, 80);
     let mut n_min = pts_raw.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
@@ -260,7 +307,7 @@ pub fn draw_dispersion_plot(ui: &mut egui::Ui, mat: Material, active_lambda_nm: 
             Pos2::new(plot.min.x, plot.max.y),
             Pos2::new(plot.max.x, plot.max.y),
         ],
-        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        Stroke::new(1.0_f32, BORDER_DEFAULT),
     );
 
     // Fraunhofer F, d, C reference lines
@@ -326,8 +373,8 @@ pub fn draw_dispersion_plot(ui: &mut egui::Ui, mat: Material, active_lambda_nm: 
 
 /// Fresnel Reflectance Curve Rs(theta), Rp(theta) from 0..90 deg with Brewster & TIR markers.
 pub fn draw_fresnel_plot(ui: &mut egui::Ui, n1: f64, n2: f64, label: &str) {
-    let title = format!("Fresnel Reflectance — {label} (Cyan: Rs, Amber: Rp)");
-    let (painter, plot) = alloc_plot_box(ui, 148.0, &title);
+    let title = format!("Fresnel — {label}");
+    let (painter, plot) = alloc_plot_box(ui, 156.0, &title, Some("Cyan Rs | Amber Rp"));
 
     let steps = 90usize;
     let mut rs_pts = Vec::with_capacity(steps + 1);
@@ -346,7 +393,7 @@ pub fn draw_fresnel_plot(ui: &mut egui::Ui, n1: f64, n2: f64, label: &str) {
             Pos2::new(plot.min.x, plot.max.y),
             Pos2::new(plot.max.x, plot.max.y),
         ],
-        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        Stroke::new(1.0_f32, BORDER_DEFAULT),
     );
 
     let font = egui::FontId::monospace(9.5);
@@ -430,14 +477,14 @@ fn draw_centered_axes(painter: &egui::Painter, plot: Rect, max_abs: f64, unit: &
             Pos2::new(plot.min.x, plot.center().y),
             Pos2::new(plot.max.x, plot.center().y),
         ],
-        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        Stroke::new(1.0_f32, BORDER_DEFAULT),
     );
     painter.line_segment(
         [
             Pos2::new(plot.center().x, plot.min.y),
             Pos2::new(plot.center().x, plot.max.y),
         ],
-        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        Stroke::new(1.0_f32, BORDER_DEFAULT),
     );
 
     let font = egui::FontId::monospace(9.5);
@@ -506,11 +553,7 @@ fn distinct_wavelengths(samples: &[FanSample]) -> Vec<f64> {
 
 /// Draw 2D (y, z) Spot Diagram from real 3D skew-ray detector hits, with RMS spot circle.
 pub fn draw_spot_diagram_3d(ui: &mut egui::Ui, det: &DetectorMetrics3D) {
-    let (painter, plot) = alloc_plot_box(
-        ui,
-        162.0,
-        "3D Sensor Spot Diagram — (Δy, Δz) around centroid",
-    );
+    let (painter, plot) = alloc_plot_box(ui, 172.0, "3D Sensor Spot Diagram", Some("(Δy, Δz)"));
 
     if det.spot_hits.is_empty() {
         painter.text(
@@ -528,7 +571,7 @@ pub fn draw_spot_diagram_3d(ui: &mut egui::Ui, det: &DetectorMetrics3D) {
     painter.rect_stroke(
         sq,
         CornerRadius::same(4),
-        Stroke::new(0.8_f32, BORDER_HAIRLINE),
+        Stroke::new(0.8_f32, BORDER_DEFAULT),
         StrokeKind::Inside,
     );
     painter.line_segment(
@@ -536,14 +579,14 @@ pub fn draw_spot_diagram_3d(ui: &mut egui::Ui, det: &DetectorMetrics3D) {
             Pos2::new(sq.min.x, sq.center().y),
             Pos2::new(sq.max.x, sq.center().y),
         ],
-        Stroke::new(0.7_f32, BORDER_HAIRLINE),
+        Stroke::new(0.7_f32, BORDER_DEFAULT),
     );
     painter.line_segment(
         [
             Pos2::new(sq.center().x, sq.min.y),
             Pos2::new(sq.center().x, sq.max.y),
         ],
-        Stroke::new(0.7_f32, BORDER_HAIRLINE),
+        Stroke::new(0.7_f32, BORDER_DEFAULT),
     );
 
     let max_r_mm = det

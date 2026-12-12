@@ -74,7 +74,6 @@ pub struct CliConfig {
 
     pub force_headless: bool,
     pub force_gui: bool,
-    pub classic_gui: bool,
 }
 
 pub enum CliOutcome {
@@ -86,17 +85,16 @@ pub enum CliOutcome {
         preset_id: String,
         status_note: Option<String>,
         start_3d: bool,
-        classic_gui: bool,
     },
 }
 
 pub fn help_text() -> String {
     format!(
-        "LightLab v{ver} — Precision Scientific 2D Optics Simulator & CLI
+        "LightLab v{ver} — Precision Scientific 2D & 3D Optics Workstation & CLI
 Exact Sellmeier Dispersion · Mueller-Stokes Polarization · Conic/Asphere Ray Tracer · ABCD Paraxial & OPD Solver
 
 USAGE:
-    lightlab                         Launch interactive Obsidian Glass Studio GUI
+    lightlab                         Launch interactive scientific optics GUI
     lightlab <scene.json>            Open scene JSON in GUI
     lightlab [OPTIONS]               Configure bench, optimize, analyze, or export headlessly
 
@@ -149,8 +147,7 @@ OPTIMIZATION, HEADLESS ANALYSIS & EXPORT:
     --cam <yaw,pitch[,dist]>         Override 3D camera angles in degrees and optional distance (mm)
     --size <WxH>                     SVG/PNG dimensions [default: 1600x900]
     --headless                       Force headless execution (prints report if no export flags set)
-    --gui                            Open Tauri Liquid Glass GUI after applying CLI edits/exports
-    --classic-gui                    Launch classic eframe/egui GUI instead of Tauri Liquid Glass
+    --gui                            Open GUI after applying CLI edits/exports
     -v, --version                    Print version
     -h, --help                       Show this help message
 
@@ -331,10 +328,6 @@ where
             }
             "--headless" => cfg.force_headless = true,
             "--gui" => cfg.force_gui = true,
-            "--classic-gui" | "--eframe" => {
-                cfg.force_gui = true;
-                cfg.classic_gui = true;
-            }
             other if !other.starts_with('-') && cfg.scene_path.is_none() => {
                 cfg.scene_path = Some(PathBuf::from(other));
             }
@@ -685,7 +678,6 @@ pub fn execute_cli(cfg: CliConfig) -> Result<CliOutcome, String> {
                 Some(notes.join(" | "))
             },
             start_3d,
-            classic_gui: cfg.classic_gui,
         })
     }
 }

@@ -14,8 +14,9 @@ use crate::render3d::{
 };
 use crate::ui::canvas::SelectedItem;
 use crate::ui::theme::{
-    draw_glass_panel, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_VIOLET,
-    BG_CANVAS, BORDER_GLASS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    bg_hud, draw_hud_panel, segment_button, segmented_group, vertical_divider, ACCENT_AMBER,
+    ACCENT_CYAN, ACCENT_EMERALD, ACCENT_PRIMARY, ACCENT_ROSE, ACCENT_VIOLET, BG_CANVAS, BG_PANEL,
+    BORDER_DEFAULT, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 pub struct Viewport3DState {
@@ -42,7 +43,7 @@ impl Default for Viewport3DState {
             render_settings: Render3DSettings::default(),
             trace_cfg: Trace3DConfig::default(),
             needs_fit: true,
-            show_rt_studio: true,
+            show_rt_studio: false,
             texture: None,
             accum_hdr: Vec::new(),
             accum_samples: 0,
@@ -88,6 +89,218 @@ pub fn draw_viewport_3d(
         }
         state.needs_fit = false;
     }
+
+    // Docked Matte 3D Viewport Control Header (unobstructed 3D canvas & zero HUD overlap)
+    egui::Frame::new()
+        .fill(BG_PANEL)
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let bar_r = ui.max_rect();
+            ui.painter().line_segment(
+                [
+                    Pos2::new(bar_r.min.x - 10.0, bar_r.max.y + 4.5),
+                    Pos2::new(bar_r.max.x + 10.0, bar_r.max.y + 4.5),
+                ],
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+            );
+
+            ui.horizontal(|ui| {
+                segmented_group(ui, |ui| {
+                    if segment_button(
+                        ui,
+                        !state.render_settings.wireframe_only,
+                        "Path-Traced",
+                        76.0,
+                    )
+                    .on_hover_text(
+                        "Progressive continuous-spectrum path tracer + photon-mapped caustics",
+                    )
+                    .clicked()
+                    {
+                        state.render_settings.wireframe_only = false;
+                    }
+                    if segment_button(
+                        ui,
+                        state.render_settings.wireframe_only,
+                        "Wireframe",
+                        68.0,
+                    )
+                    .clicked()
+                    {
+                        state.render_settings.wireframe_only = true;
+                    }
+                });
+                vertical_divider(ui, 20.0);
+                for (preset, lbl) in [
+                    (CameraPreset3D::Isometric, "Iso"),
+                    (CameraPreset3D::StudioHero, "Hero"),
+                    (CameraPreset3D::TopDown, "Top"),
+                    (CameraPreset3D::SideXZ, "Side"),
+                ] {
+                    if ui.small_button(lbl).clicked() {
+                        if preset == CameraPreset3D::StudioHero {
+                            state.camera.fit_studio_hero(scene);
+                        } else {
+                            state.camera.set_preset(preset);
+                            state.camera.fit_scene(scene);
+                        }
+                    }
+                }
+                if ui.small_button("Fit").on_hover_text("Reframe [F]").clicked() {
+                    state.needs_fit = true;
+                }
+                vertical_divider(ui, 20.0);
+                ui.toggle_value(&mut state.show_rt_studio, "Render Settings")
+                    .on_hover_text("Toggle backdrop, caustics, sampling, DoF, bloom & pupil controls");
+
+                let mode_tag = if state.render_settings.wireframe_only {
+                    "3D WIREFRAME".to_string()
+                } else if state.last_was_hq {
+                    format!(
+                        "PT {}×{} · SPP {}/{} ({:.0} ms)",
+                        state.last_dims.0,
+                        state.last_dims.1,
+                        state.accum_samples,
+                        state.render_settings.target_spp,
+                        state.last_render_ms
+                    )
+                } else {
+                    format!(
+                        "DRAFT {}×{} ({:.0} ms)",
+                        state.last_dims.0, state.last_dims.1, state.last_render_ms
+                    )
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(mode_tag)
+                            .monospace()
+                            .size(10.3)
+                            .color(ACCENT_PRIMARY),
+                    );
+                });
+            });
+
+            if state.show_rt_studio {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Backdrop:").size(10.5).color(TEXT_MUTED));
+                    for b in [
+                        StudioBackdrop::Breadboard,
+                        StudioBackdrop::BrightStudio,
+                        StudioBackdrop::Darkroom,
+                        StudioBackdrop::Void,
+                    ] {
+                        let selected_b = state.render_settings.backdrop == b;
+                        if ui.selectable_label(selected_b, b.label()).clicked() && !selected_b {
+                            state.render_settings.backdrop = b;
+                            if b == StudioBackdrop::BrightStudio {
+                                state.render_settings.show_emitters = false;
+                                state.render_settings.gobo_shadow = true;
+                                state.render_settings.caustics_enabled = true;
+                            } else if b == StudioBackdrop::Breadboard {
+                                state.render_settings.show_emitters = true;
+                                state.render_settings.gobo_shadow = false;
+                            }
+                            outcome.world_rebuild_needed = true;
+                        }
+                    }
+                    vertical_divider(ui, 16.0);
+                    if ui
+                        .checkbox(&mut state.render_settings.caustics_enabled, "Caustics")
+                        .on_hover_text(
+                            "Real continuous-spectrum photon-mapped rainbow & lens caustics",
+                        )
+                        .changed()
+                    {
+                        outcome.world_rebuild_needed = true;
+                    }
+                    ui.checkbox(&mut state.render_settings.spectral_rt, "Spectral RT")
+                        .on_hover_text("Continuous 390–700 nm CIE wavelength dispersion");
+                    ui.checkbox(&mut state.render_settings.gobo_shadow, "Gobo")
+                        .on_hover_text("Studio split shadow flag for high-contrast caustics");
+                    ui.checkbox(&mut state.render_settings.show_beams, "Beams");
+                    ui.checkbox(&mut state.render_settings.show_emitters, "Emitters");
+                    ui.checkbox(&mut state.render_settings.wireframe_overlay, "Wire");
+                });
+
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("SPP:").size(10.5).color(TEXT_MUTED));
+                    for spp in [16u32, 32, 64, 128] {
+                        ui.selectable_value(
+                            &mut state.render_settings.target_spp,
+                            spp,
+                            format!("{spp}"),
+                        );
+                    }
+                    vertical_divider(ui, 16.0);
+                    ui.label(RichText::new("Bloom").size(10.5).color(TEXT_MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut state.render_settings.bloom_strength)
+                            .range(0.0..=1.2)
+                            .speed(0.02)
+                            .fixed_decimals(2),
+                    );
+                    ui.label(RichText::new("DoF").size(10.5).color(TEXT_MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut state.render_settings.dof_aperture_mm)
+                            .range(0.0..=20.0)
+                            .speed(0.1)
+                            .fixed_decimals(1)
+                            .suffix("mm"),
+                    );
+                    ui.label(RichText::new("EV").size(10.5).color(TEXT_MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut state.render_settings.exposure)
+                            .range(0.3..=3.5)
+                            .speed(0.03)
+                            .fixed_decimals(2),
+                    );
+                    ui.label(RichText::new("Bounces").size(10.5).color(TEXT_MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut state.render_settings.max_camera_bounces)
+                            .range(3..=12),
+                    );
+                    vertical_divider(ui, 16.0);
+                    ui.label(RichText::new("Pupil:").size(10.5).color(TEXT_MUTED));
+                    for (rings, lbl) in [(2, "19"), (3, "37"), (4, "61")] {
+                        if ui
+                            .selectable_label(state.trace_cfg.pupil_rings == rings, lbl)
+                            .clicked()
+                        {
+                            state.trace_cfg.pupil_rings = rings;
+                            outcome.trace_cfg_changed = true;
+                        }
+                    }
+                    let is_hex = state.trace_cfg.pattern == PupilPattern3D::CircularHex;
+                    if ui
+                        .small_button(if is_hex { "Hex" } else { "Cross" })
+                        .clicked()
+                    {
+                        state.trace_cfg.pattern = if is_hex {
+                            PupilPattern3D::CrossAxes
+                        } else {
+                            PupilPattern3D::CircularHex
+                        };
+                        outcome.trace_cfg_changed = true;
+                    }
+                    vertical_divider(ui, 16.0);
+                    ui.label(RichText::new("Photons:").size(10.5).color(TEXT_MUTED));
+                    for (cnt, lbl) in [(80_000, "80k"), (180_000, "180k"), (360_000, "360k")] {
+                        if ui
+                            .selectable_label(state.render_settings.caustic_photons == cnt, lbl)
+                            .clicked()
+                        {
+                            state.render_settings.caustic_photons = cnt;
+                            outcome.world_rebuild_needed = true;
+                        }
+                    }
+                });
+            }
+        });
 
     let avail = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
@@ -299,193 +512,23 @@ pub fn draw_viewport_3d(
     // 3D Orientation Axis Triad (bottom-right)
     draw_axis_triad_3d(&painter, rect, &state.camera);
 
-    // Floating Obsidian Glass 3D Telemetry HUD (top-right)
+    // Floating Matte 3D Telemetry HUD (top-right, completely unobstructed)
     draw_3d_telemetry_hud(&painter, rect, analysis3d, world3d, state);
 
-    // Floating Obsidian Glass 3D RT Studio Controls HUD (top-left)
-    egui::Area::new(egui::Id::new("hud_3d_controls"))
-        .fixed_pos(Pos2::new(rect.min.x + 12.0, rect.min.y + 12.0))
-        .show(ui.ctx(), |ui| {
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(12, 17, 27, 228))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 68, 96)))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut state.render_settings.wireframe_only,
-                            false,
-                            "✦ Path-Traced",
-                        )
-                        .on_hover_text("Progressive continuous-spectrum path tracer + photon-mapped caustics");
-                        ui.selectable_value(
-                            &mut state.render_settings.wireframe_only,
-                            true,
-                            "◇ Wire",
-                        );
-                        ui.separator();
-                        for (preset, lbl) in [
-                            (CameraPreset3D::Isometric, "Iso"),
-                            (CameraPreset3D::StudioHero, "Hero"),
-                            (CameraPreset3D::TopDown, "Top"),
-                            (CameraPreset3D::SideXZ, "Side"),
-                        ] {
-                            if ui.small_button(lbl).clicked() {
-                                if preset == CameraPreset3D::StudioHero {
-                                    state.camera.fit_studio_hero(scene);
-                                } else {
-                                    state.camera.set_preset(preset);
-                                    state.camera.fit_scene(scene);
-                                }
-                            }
-                        }
-                        if ui.small_button("Fit").on_hover_text("Reframe [F]").clicked() {
-                            state.needs_fit = true;
-                        }
-                        ui.separator();
-                        let toggle_lbl = if state.show_rt_studio { "▾ RT" } else { "▸ RT" };
-                        if ui.small_button(toggle_lbl).on_hover_text("Show/hide Raytracing Studio controls").clicked() {
-                            state.show_rt_studio = !state.show_rt_studio;
-                        }
-                    });
-
-                    if state.show_rt_studio {
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Studio:").size(10.5).color(TEXT_MUTED));
-                            for b in [
-                                StudioBackdrop::Breadboard,
-                                StudioBackdrop::BrightStudio,
-                                StudioBackdrop::Darkroom,
-                                StudioBackdrop::Void,
-                            ] {
-                                let selected_b = state.render_settings.backdrop == b;
-                                if ui.selectable_label(selected_b, b.label()).clicked() && !selected_b {
-                                    state.render_settings.backdrop = b;
-                                    if b == StudioBackdrop::BrightStudio {
-                                        state.render_settings.show_emitters = false;
-                                        state.render_settings.gobo_shadow = true;
-                                        state.render_settings.caustics_enabled = true;
-                                    } else if b == StudioBackdrop::Breadboard {
-                                        state.render_settings.show_emitters = true;
-                                        state.render_settings.gobo_shadow = false;
-                                    }
-                                    outcome.world_rebuild_needed = true;
-                                }
-                            }
-                        });
-
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .checkbox(&mut state.render_settings.caustics_enabled, "Caustics")
-                                .on_hover_text("Real continuous-spectrum photon-mapped rainbow & lens caustics on tabletop")
-                                .changed()
-                            {
-                                outcome.world_rebuild_needed = true;
-                            }
-                            ui.checkbox(&mut state.render_settings.spectral_rt, "Spectral RT")
-                                .on_hover_text("Continuous 390–700 nm CIE wavelength dispersion through crystal glass");
-                            ui.checkbox(&mut state.render_settings.gobo_shadow, "Gobo")
-                                .on_hover_text("Studio split shadow flag for dramatic high-contrast rainbow photography");
-                            ui.checkbox(&mut state.render_settings.show_beams, "Beams");
-                            ui.checkbox(&mut state.render_settings.show_emitters, "Emitters");
-                            ui.checkbox(&mut state.render_settings.wireframe_overlay, "Wire");
-                        });
-
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("SPP:").size(10.5).color(TEXT_MUTED));
-                            for spp in [16u32, 32, 64, 128] {
-                                ui.selectable_value(
-                                    &mut state.render_settings.target_spp,
-                                    spp,
-                                    format!("{spp}"),
-                                );
-                            }
-                            ui.separator();
-                            ui.label(RichText::new("Bloom").size(10.5).color(TEXT_MUTED));
-                            ui.add(
-                                egui::DragValue::new(&mut state.render_settings.bloom_strength)
-                                    .range(0.0..=1.2)
-                                    .speed(0.02)
-                                    .fixed_decimals(2),
-                            );
-                            ui.label(RichText::new("DoF").size(10.5).color(TEXT_MUTED));
-                            ui.add(
-                                egui::DragValue::new(&mut state.render_settings.dof_aperture_mm)
-                                    .range(0.0..=20.0)
-                                    .speed(0.1)
-                                    .fixed_decimals(1)
-                                    .suffix("mm"),
-                            );
-                            ui.label(RichText::new("EV").size(10.5).color(TEXT_MUTED));
-                            ui.add(
-                                egui::DragValue::new(&mut state.render_settings.exposure)
-                                    .range(0.3..=3.5)
-                                    .speed(0.03)
-                                    .fixed_decimals(2),
-                            );
-                            ui.label(RichText::new("Bounces").size(10.5).color(TEXT_MUTED));
-                            ui.add(
-                                egui::DragValue::new(&mut state.render_settings.max_camera_bounces)
-                                    .range(3..=12),
-                            );
-                        });
-
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("3D Pupil:").size(10.5).color(TEXT_MUTED));
-                            for (rings, lbl) in [(2, "19"), (3, "37"), (4, "61")] {
-                                if ui
-                                    .selectable_label(state.trace_cfg.pupil_rings == rings, lbl)
-                                    .clicked()
-                                {
-                                    state.trace_cfg.pupil_rings = rings;
-                                    outcome.trace_cfg_changed = true;
-                                }
-                            }
-                            let is_hex = state.trace_cfg.pattern == PupilPattern3D::CircularHex;
-                            if ui
-                                .small_button(if is_hex { "Hex" } else { "Cross" })
-                                .clicked()
-                            {
-                                state.trace_cfg.pattern = if is_hex {
-                                    PupilPattern3D::CrossAxes
-                                } else {
-                                    PupilPattern3D::CircularHex
-                                };
-                                outcome.trace_cfg_changed = true;
-                            }
-                            ui.separator();
-                            ui.label(RichText::new("Photons:").size(10.5).color(TEXT_MUTED));
-                            for (cnt, lbl) in [(80_000, "80k"), (180_000, "180k"), (360_000, "360k")] {
-                                if ui
-                                    .selectable_label(state.render_settings.caustic_photons == cnt, lbl)
-                                    .clicked()
-                                {
-                                    state.render_settings.caustic_photons = cnt;
-                                    outcome.world_rebuild_needed = true;
-                                }
-                            }
-                        });
-                    }
-                });
-        });
-
-    // Subtle 3D interaction hint (bottom-left)
-    let hint_col = if state.render_settings.backdrop == StudioBackdrop::BrightStudio {
-        Color32::from_rgb(70, 82, 102)
-    } else {
-        TEXT_MUTED
-    };
-    painter.text(
-        Pos2::new(rect.min.x + 12.0, rect.max.y - 10.0),
-        egui::Align2::LEFT_BOTTOM,
-        "L-Drag: Orbit 360°  ·  R/Shift-Drag: Pan  ·  Scroll: Zoom  ·  Click: Select  ·  [3] 2D/3D  ·  [F] Fit",
-        egui::FontId::proportional(10.5),
-        hint_col,
+    // Legible Matte 3D Interaction Hint Pill (bottom-left)
+    let hint_text =
+        "L-Drag: Orbit  |  R/Shift-Drag: Pan  |  Scroll: Zoom  |  Click: Select  |  [3] 2D/3D  |  [F] Fit";
+    let hint_galley =
+        painter.layout_no_wrap(hint_text.into(), egui::FontId::monospace(9.8), TEXT_SECONDARY);
+    let hint_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x + 12.0, rect.max.y - hint_galley.size().y - 18.0),
+        hint_galley.size() + EguiVec2::new(14.0, 8.0),
+    );
+    draw_hud_panel(&painter, hint_rect, BORDER_DEFAULT, 5);
+    painter.galley(
+        hint_rect.min + EguiVec2::new(7.0, 4.0),
+        hint_galley,
+        Color32::WHITE,
     );
 
     outcome
@@ -624,16 +667,8 @@ fn draw_axis_triad_3d(painter: &egui::Painter, rect: Rect, cam: &Camera3D) {
     let (_, _, right, up) = cam.basis();
     let origin = Pos2::new(rect.max.x - 42.0, rect.max.y - 42.0);
     let len = 24.0_f32;
-    painter.circle_filled(
-        origin,
-        30.0,
-        Color32::from_rgba_unmultiplied(12, 17, 27, 210),
-    );
-    painter.circle_stroke(
-        origin,
-        30.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(48, 64, 92)),
-    );
+    painter.circle_filled(origin, 30.0, bg_hud());
+    painter.circle_stroke(origin, 30.0, Stroke::new(1.0_f32, BORDER_DEFAULT));
 
     for (axis, label, col) in [
         (Vec3::X, "X", ACCENT_ROSE),
@@ -679,7 +714,7 @@ fn draw_3d_telemetry_hud(
             state.last_dims.0, state.last_dims.1, state.last_render_ms
         )
     };
-    lines.push((mode_tag, ACCENT_CYAN));
+    lines.push((mode_tag, ACCENT_PRIMARY));
     lines.push((
         format!(
             "3D Rays: {} · Caustic Hits: {}k",
@@ -723,7 +758,7 @@ fn draw_3d_telemetry_hud(
         Pos2::new(rect.max.x - box_w - 12.0, rect.min.y + 12.0),
         EguiVec2::new(box_w, box_h),
     );
-    draw_glass_panel(painter, hud_rect, BORDER_GLASS, 8);
+    draw_hud_panel(painter, hud_rect, BORDER_DEFAULT, 6);
     for (i, (text, col)) in lines.into_iter().enumerate() {
         painter.text(
             Pos2::new(hud_rect.min.x + 10.0, hud_rect.min.y + 8.0 + i as f32 * 16.0),

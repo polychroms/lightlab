@@ -2,7 +2,6 @@
 
 use eframe::egui;
 use lightlab::cli::{execute_cli, parse_args, CliOutcome};
-use lightlab::tauri_app::run_tauri_gui;
 use lightlab::ui::LightLabApp;
 
 fn load_app_icon() -> Option<egui::IconData> {
@@ -19,34 +18,25 @@ fn main() {
         }
     };
 
-    let (initial, classic_gui) = match execute_cli(cfg) {
+    let initial = match execute_cli(cfg) {
         Ok(CliOutcome::ExitSuccess) => return,
         Ok(CliOutcome::LaunchGui {
             scene,
             preset_id,
             status_note,
             start_3d,
-            classic_gui,
-        }) => (Some((*scene, preset_id, status_note, start_3d)), classic_gui),
+        }) => Some((*scene, preset_id, status_note, start_3d)),
         Err(err) => {
             eprintln!("error: {err}");
             std::process::exit(1);
         }
     };
 
-    if !classic_gui {
-        if let Err(err) = run_tauri_gui(initial) {
-            eprintln!("error: {err}");
-            std::process::exit(1);
-        }
-        return;
-    }
-
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("LightLab — Precision Scientific Optics Studio")
+        .with_title("LightLab — Scientific Optics Workstation")
         .with_app_id("lightlab")
-        .with_inner_size([1440.0, 880.0])
-        .with_min_inner_size([1020.0, 640.0]);
+        .with_inner_size([1480.0, 900.0])
+        .with_min_inner_size([1060.0, 660.0]);
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
